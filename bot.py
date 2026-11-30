@@ -14,14 +14,27 @@
   GITHUB_TOKEN       - (необязательно) токен с правом contents:write — чтобы команда
                         «обновить стиль» могла сама закоммитить style.md/examples.txt
   GITHUB_REPOSITORY  - (обычно задаётся GitHub Actions автоматически) "owner/repo"
+
+Кросспостинг (необязательно; без этих переменных кнопки не показываются):
+  THREADS_ACCESS_TOKEN   - long-lived токен Threads API (секрет)
+  THREADS_USER_ID        - (необязательно) ID профиля Threads, по умолчанию берётся через /me
+  PINTEREST_ACCESS_TOKEN - токен Pinterest API (секрет) — ИЛИ тройка ниже для автообновления:
+  PINTEREST_APP_ID, PINTEREST_APP_SECRET, PINTEREST_REFRESH_TOKEN (секреты)
+  PINTEREST_BOARD_ID     - (необязательно) доска по умолчанию; без неё бот предложит выбрать доску
+  PINTEREST_SANDBOX      - (необязательно) "1" — публиковать в sandbox (для Trial-доступа)
+  CHANNEL_URL            - (необязательно) ссылка, которая ставится в пин, например https://t.me/xxx
 """
 import base64
+import html as htmlmod
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -47,6 +60,18 @@ TG = f"https://api.telegram.org/bot{TG_TOKEN}"
 MAX_IMAGES = 5
 VARIANT_SEP = "===ВАРИАНТ==="
 
+THREADS_TOKEN = os.environ.get("THREADS_ACCESS_TOKEN", "").strip()
+THREADS_USER = os.environ.get("THREADS_USER_ID", "").strip()
+PIN_TOKEN = os.environ.get("PINTEREST_ACCESS_TOKEN", "").strip()
+PIN_APP_ID = os.environ.get("PINTEREST_APP_ID", "").strip()
+PIN_APP_SECRET = os.environ.get("PINTEREST_APP_SECRET", "").strip()
+PIN_REFRESH = os.environ.get("PINTEREST_REFRESH_TOKEN", "").strip()
+PIN_BOARD = os.environ.get("PINTEREST_BOARD_ID", "").strip()
+PIN_API = "https://api-sandbox.pinterest.com/v5" if os.environ.get("PINTEREST_SANDBOX", "").strip() == "1" else "https://api.pinterest.com/v5"
+CHANNEL_URL = os.environ.get("CHANNEL_URL", "").strip()
+THREADS_ON = bool(THREADS_TOKEN)
+PIN_ON = bool(PIN_TOKEN or (PIN_APP_ID and PIN_APP_SECRET and PIN_REFRESH))
+
 POST_BUTTONS = {
     "inline_keyboard": [
         [
@@ -61,6 +86,11 @@ POST_BUTTONS = {
         ],
     ]
 }
+_xp_row = ([{"text": "🧵 В Threads", "callback_data": "xp_threads"}] if THREADS_ON else []) + (
+    [{"text": "📌 В Pinterest", "callback_data": "xp_pin"}] if PIN_ON else []
+)
+if _xp_row:
+    POST_BUTTONS["inline_keyboard"].append(_xp_row)
 EDIT_INSTRUCTIONS = {
     "ei_short": "сделай его короче, убери не самое важное",
     "ei_detailed": "сделай его подробнее, добавь больше деталей о продукте/месте (если нужно уточнить факты — поищи их в интернете)",
@@ -278,7 +308,9 @@ HELP = (
 
 
 def send(chat_id, text, reply_to=None, buttons=False):
+    """Отправляет текст (длинный — кусками). Возвращает message_id последнего куска."""
     chunks = [text[i : i + 4000] for i in range(0, len(text), 4000)] or [""]
+    last_id = None
     for i, chunk in enumerate(chunks):
         params = {"chat_id": chat_id, "text": chunk, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}}
         if reply_to:
@@ -286,10 +318,11 @@ def send(chat_id, text, reply_to=None, buttons=False):
         if buttons and i == len(chunks) - 1:  # кнопки только под последним куском длинного поста
             params["reply_markup"] = POST_BUTTONS
         try:
-            tg("sendMessage", **params)
+            last_id = tg("sendMessage", **params)["message_id"]
         except RuntimeError:  # сломанная разметка — отправим как простой текст
             params.pop("parse_mode")
-            tg("sendMessage", **params)
+            last_id = tg("sendMessage", **params)["message_id"]
+    return last_id
 
 
 def drop_status(chat_id, status_id):
@@ -358,6 +391,442 @@ def do_update_style(chat_id, doc, reply_to):
         raise
 
 
+# ---------- Кросспостинг: Threads и Pinterest ----------
+# Фото к постам и состояние превью храним в памяти текущего запуска. Если запуск сменился,
+# фото берутся из самого превью (это фото-сообщение) или из исходного сообщения автора.
+POST_PHOTOS = {}  # (chat_id, message_id поста) -> [file_id, ...]
+PREVIEWS = {}  # (chat_id, message_id превью) -> dict
+THREADS_LIMIT = 500
+_pin_token_cache = {"token": PIN_TOKEN, "until": 0 if not PIN_TOKEN else float("inf")}
+_boards_cache = []
+
+
+def http_form(url, params, headers=None, method="POST", timeout=60):
+    """POST/DELETE с application/x-www-form-urlencoded (нужно Threads и OAuth Pinterest)."""
+    body = urllib.parse.urlencode(params).encode()
+    h = {"Content-Type": "application/x-www-form-urlencoded"}
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=body, headers=h, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:500]}") from None
+
+
+def html_to_plain(text):
+    text = re.sub(r"<br\s*/?>", "\n", text or "")
+    text = re.sub(r"<[^>]+>", "", text)
+    return htmlmod.unescape(text).strip()
+
+
+def strip_variant_header(post_html):
+    return re.sub(r"^\s*<b>Вариант \d+</b>\s*", "", post_html or "")
+
+
+def threads_len(text):
+    """Threads считает эмодзи по числу UTF-8 байт — считаем так же, с запасом."""
+    return sum(1 if ord(ch) < 0x2000 else len(ch.encode()) for ch in text)
+
+
+def remember_photos(chat_id, message_id, photos):
+    if message_id and photos:
+        POST_PHOTOS[(chat_id, message_id)] = list(photos)
+
+
+def photos_for_post(chat_id, msg):
+    """Фото к посту: из памяти, иначе из сообщения автора, на которое отвечал бот."""
+    got = POST_PHOTOS.get((chat_id, msg.get("message_id")))
+    if got:
+        return got
+    src = msg.get("reply_to_message") or {}
+    if src.get("photo"):
+        return [src["photo"][-1]["file_id"]]
+    if src.get("document", {}).get("mime_type", "").startswith("image/"):
+        return [src["document"]["file_id"]]
+    return []
+
+
+# --- Адаптация текста через Claude ---
+def adapt_for_threads(post_html, extra=""):
+    plain = html_to_plain(strip_variant_header(post_html))
+    prompt = (
+        f"Вот пост из Telegram-канала:\n\n{plain}\n\n"
+        "Адаптируй его для Threads. Требования:\n"
+        "- обычный текст, БЕЗ HTML-тегов и без markdown;\n"
+        "- строго не длиннее 430 символов (каждый эмодзи считай за 4 символа);\n"
+        "- голос и стиль канала сохраняем: цепляющая первая строка, главное о продукте/месте, "
+        "личное впечатление, если оно есть в посте; адрес/цена — если есть и влезают;\n"
+        "- 1-2 эмодзи, без хэштегов в тексте;\n"
+        "- не выдумывай фактов, которых нет в посте.\n"
+        + (f"- дополнительно: {extra}\n" if extra else "")
+        + "\nОтветь строго в формате:\nTEXT: <текст поста>\nTAG: <одна тема для Threads, 1-2 слова без #, например бьюти, книги, парфюм>"
+    )
+    for _ in range(2):
+        out = ask_claude([{"type": "text", "text": prompt}], search=False)
+        text, tag = out, ""
+        if "TAG:" in out:
+            text, tag = out.rsplit("TAG:", 1)
+        text = html_to_plain(text.replace("TEXT:", "", 1))
+        tag = re.sub(r"[.&#\n]", "", tag).strip()[:50]
+        if threads_len(text) <= THREADS_LIMIT:
+            return text, tag
+        prompt += f"\n\nПрошлый вариант был слишком длинным ({threads_len(text)} символов). Сократи сильнее."
+    while threads_len(text) > THREADS_LIMIT - 1:  # крайний случай — режем по предложению/слову
+        text = text[: text.rfind(" ", 0, len(text) - 5)].rstrip(" ,.;:-")
+    return text + "…", tag
+
+
+def adapt_for_pinterest(post_html, extra=""):
+    plain = html_to_plain(strip_variant_header(post_html))
+    prompt = (
+        f"Вот пост из Telegram-канала:\n\n{plain}\n\n"
+        "Сделай из него описание пина для Pinterest (русскоязычная аудитория). Требования:\n"
+        "- TITLE: цепляющий заголовок с ключевыми словами (бренд, продукт, категория), не длиннее 90 символов;\n"
+        "- DESCRIPTION: 2-4 предложения, до 450 символов, естественно вплети поисковые ключевые слова, "
+        "в конце 3-5 хэштегов; без HTML;\n"
+        "- ALT: описание того, что на фото, для незрячих, до 200 символов;\n"
+        "- не выдумывай фактов, которых нет в посте.\n"
+        + (f"- дополнительно: {extra}\n" if extra else "")
+        + "\nОтветь строго в формате трёх строк:\nTITLE: ...\nDESCRIPTION: ...\nALT: ..."
+    )
+    out = ask_claude([{"type": "text", "text": prompt}], search=False)
+    m = re.search(r"TITLE:\s*(.*?)\s*DESCRIPTION:\s*(.*?)\s*(?:ALT:\s*(.*))?$", out, re.S)
+    if not m:
+        raise RuntimeError("модель не вернула заголовок/описание пина")
+    title, desc, alt = (html_to_plain(x or "") for x in m.groups())
+    return title[:100], desc[:500], alt[:500]
+
+
+# --- Превью ---
+def preview_caption(p):
+    n = len(p.get("photos") or [])
+    if p["platform"] == "threads":
+        head = f"🧵 Превью для Threads (фото: {n}, тема: {p.get('tag') or '—'})"
+        body = htmlmod.escape(p["text"])
+    else:
+        head = f"📌 Превью для Pinterest (фото: {min(n, 1)})"
+        body = (f"<b>Заголовок:</b> {htmlmod.escape(p['title'])}\n<b>Описание:</b> {htmlmod.escape(p['desc'])}\n"
+                f"<b>Alt:</b> {htmlmod.escape(p['alt'])}")
+    if not n:
+        body += "\n\n⚠️ Не нашла фото к посту — пришлите фото ответом на это сообщение."
+    return f"{head}\n\n{body}"
+
+
+def preview_buttons(p):
+    rows = []
+    if p["platform"] == "threads":
+        rows.append([{"text": "✅ Опубликовать в Threads", "callback_data": "xpub_t"}])
+    elif PIN_BOARD:
+        rows.append([{"text": "✅ Опубликовать в Pinterest", "callback_data": f"pb:{PIN_BOARD}"}])
+    else:
+        try:
+            boards = pin_boards()
+        except Exception as e:
+            log(f"Pinterest: не удалось получить доски: {e}")
+            boards = []
+        for b in boards[:8]:
+            rows.append([{"text": f"📌 {b['name'][:40]}", "callback_data": f"pb:{b['id']}"}])
+        if not boards:
+            rows.append([{"text": "⚠️ Доски не найдены — создайте доску в Pinterest", "callback_data": "xp_noop"}])
+    rows.append([{"text": "🔄 Другой вариант", "callback_data": "xp_redo"}, {"text": "❌ Отмена", "callback_data": "xp_cancel"}])
+    return {"inline_keyboard": rows}
+
+
+def send_preview(chat_id, p, reply_to=None):
+    params = {"chat_id": chat_id, "parse_mode": "HTML", "reply_markup": preview_buttons(p)}
+    if reply_to:
+        params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+    caption = preview_caption(p)
+    if p.get("photos") and len(caption) <= 1024:
+        sent = tg("sendPhoto", photo=p["photos"][0], caption=caption, **params)
+    else:
+        sent = tg("sendMessage", text=caption, link_preview_options={"is_disabled": True}, **params)
+    PREVIEWS[(chat_id, sent["message_id"])] = p
+    return sent["message_id"]
+
+
+def preview_from_message(msg):
+    """Восстанавливает превью из самого сообщения, если бот успел перезапуститься."""
+    text = msg.get("caption") or msg.get("text") or ""
+    photos = [msg["photo"][-1]["file_id"]] if msg.get("photo") else []
+    head, _, body = text.partition("\n\n")
+    body = body.split("\n\n⚠️ Не нашла фото", 1)[0]
+    if head.startswith("🧵"):
+        m = re.search(r"тема: (.*?)\)", head)
+        tag = m.group(1) if m and m.group(1) != "—" else ""
+        return {"platform": "threads", "text": body.strip(), "tag": tag, "photos": photos, "source": body.strip()}
+    if head.startswith("📌"):
+        m = re.search(r"Заголовок:\s*(.*?)\nОписание:\s*(.*?)\nAlt:\s*(.*)$", body, re.S)
+        if m:
+            title, desc, alt = (x.strip() for x in m.groups())
+            return {"platform": "pinterest", "title": title, "desc": desc, "alt": alt, "photos": photos,
+                    "source": f"{title}\n{desc}"}
+    return None
+
+
+def make_preview(platform, source_html, photos, extra=""):
+    p = {"platform": platform, "source": source_html, "photos": photos}
+    if platform == "threads":
+        p["text"], p["tag"] = adapt_for_threads(source_html, extra)
+    else:
+        p["title"], p["desc"], p["alt"] = adapt_for_pinterest(source_html, extra)
+    return p
+
+
+# --- Хостинг фото для Threads (Threads берёт картинку только по публичной ссылке) ---
+MEDIA_BRANCH = "media"
+
+
+def _gh():
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if not repo or not token:
+        raise RuntimeError("для Threads нужен GITHUB_TOKEN и GITHUB_REPOSITORY (временный хостинг фото)")
+    return repo, {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+
+
+def _ensure_media_branch():
+    repo, h = _gh()
+    try:
+        http(f"https://api.github.com/repos/{repo}/git/ref/heads/{MEDIA_BRANCH}", headers=h, timeout=30)
+        return
+    except RuntimeError as e:
+        if "HTTP 404" not in str(e):
+            raise
+    default = http(f"https://api.github.com/repos/{repo}", headers=h, timeout=30)["default_branch"]
+    sha = http(f"https://api.github.com/repos/{repo}/git/ref/heads/{default}", headers=h, timeout=30)["object"]["sha"]
+    http(f"https://api.github.com/repos/{repo}/git/refs", {"ref": f"refs/heads/{MEDIA_BRANCH}", "sha": sha}, headers=h, timeout=30)
+
+
+def upload_public_image(data):
+    """Кладёт фото во временную ветку media репозитория. Возвращает (url, path, sha)."""
+    repo, h = _gh()
+    _ensure_media_branch()
+    path = f"tmp/{uuid.uuid4().hex}.jpg"
+    res = http(f"https://api.github.com/repos/{repo}/contents/{path}",
+               {"message": "tmp: фото для Threads", "content": base64.b64encode(data).decode(), "branch": MEDIA_BRANCH},
+               headers=h, method="PUT", timeout=60)
+    return f"https://raw.githubusercontent.com/{repo}/{MEDIA_BRANCH}/{path}", path, res["content"]["sha"]
+
+
+def delete_public_image(path, sha):
+    try:
+        repo, h = _gh()
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/contents/{path}",
+            data=json.dumps({"message": "tmp: удалить фото", "sha": sha, "branch": MEDIA_BRANCH}).encode(),
+            headers={**h, "Content-Type": "application/json"}, method="DELETE")
+        urllib.request.urlopen(req, timeout=30).read()
+    except Exception as e:
+        log(f"Не удалось удалить временное фото {path}: {e}")
+
+
+# --- Threads API ---
+TH_API = "https://graph.threads.net/v1.0"
+
+
+def threads_refresh_token():
+    """Продлевает long-lived токен Threads (действует 60 дней). Вызывается при старте запуска."""
+    global THREADS_TOKEN
+    if not THREADS_TOKEN:
+        return
+    try:
+        res = http(f"https://graph.threads.net/refresh_access_token?grant_type=th_refresh_token&access_token={THREADS_TOKEN}", timeout=30)
+        THREADS_TOKEN = res.get("access_token") or THREADS_TOKEN
+        days = int(res.get("expires_in", 0)) // 86400
+        log(f"Threads: токен продлён, действует ещё ~{days} дн.")
+    except Exception as e:
+        log(f"Threads: не удалось продлить токен: {e}")
+        notify_owners("⚠️ Не получилось продлить токен Threads — возможно, он истёк. "
+                      "Сгенерируйте новый и обновите секрет THREADS_ACCESS_TOKEN.")
+
+
+def threads_user():
+    global THREADS_USER
+    if not THREADS_USER:
+        THREADS_USER = http(f"{TH_API}/me?fields=id&access_token={THREADS_TOKEN}", timeout=30)["id"]
+    return THREADS_USER
+
+
+def _threads_wait(container_id):
+    for _ in range(20):
+        st = http(f"{TH_API}/{container_id}?fields=status,error_message&access_token={THREADS_TOKEN}", timeout=30)
+        if st.get("status") == "FINISHED":
+            return
+        if st.get("status") in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Threads: контейнер {st.get('status')}: {st.get('error_message', '')}")
+        time.sleep(3)
+    raise RuntimeError("Threads: фото слишком долго обрабатывается")
+
+
+def threads_publish(text, tag, photo_ids):
+    uid = threads_user()
+    uploaded = []
+    try:
+        urls = []
+        for fid in photo_ids[:10]:
+            url, path, sha = upload_public_image(download_file_bytes(fid))
+            uploaded.append((path, sha))
+            urls.append(url)
+        base = {"access_token": THREADS_TOKEN}
+        if len(urls) > 1:
+            children = []
+            for u in urls:
+                c = http_form(f"{TH_API}/{uid}/threads", {**base, "media_type": "IMAGE", "image_url": u, "is_carousel_item": "true"})
+                children.append(c["id"])
+            for c in children:
+                _threads_wait(c)
+            params = {**base, "media_type": "CAROUSEL", "children": ",".join(children), "text": text}
+        elif urls:
+            params = {**base, "media_type": "IMAGE", "image_url": urls[0], "text": text}
+        else:
+            params = {**base, "media_type": "TEXT", "text": text}
+        if tag:
+            params["topic_tag"] = tag
+        cid = http_form(f"{TH_API}/{uid}/threads", params)["id"]
+        _threads_wait(cid)
+        mid = http_form(f"{TH_API}/{uid}/threads_publish", {**base, "creation_id": cid})["id"]
+        try:
+            return http(f"{TH_API}/{mid}?fields=permalink&access_token={THREADS_TOKEN}", timeout=30).get("permalink", "")
+        except Exception:
+            return ""
+    finally:
+        for path, sha in uploaded:
+            delete_public_image(path, sha)
+
+
+# --- Pinterest API ---
+def pin_token():
+    c = _pin_token_cache
+    if c["token"] and time.time() < c["until"]:
+        return c["token"]
+    auth = base64.b64encode(f"{PIN_APP_ID}:{PIN_APP_SECRET}".encode()).decode()
+    res = http_form(f"{PIN_API}/oauth/token", {"grant_type": "refresh_token", "refresh_token": PIN_REFRESH},
+                    headers={"Authorization": f"Basic {auth}"}, timeout=30)
+    c["token"] = res["access_token"]
+    c["until"] = time.time() + int(res.get("expires_in", 3600)) - 300
+    return c["token"]
+
+
+def pin_boards():
+    if not _boards_cache:
+        res = http(f"{PIN_API}/boards?page_size=50", headers={"Authorization": f"Bearer {pin_token()}"}, timeout=30)
+        _boards_cache.extend({"id": b["id"], "name": b.get("name", "")} for b in res.get("items", []))
+    return _boards_cache
+
+
+def pin_publish(board_id, title, desc, alt, photo_id):
+    body = {
+        "board_id": board_id,
+        "title": title,
+        "description": desc,
+        "alt_text": alt,
+        "media_source": {"source_type": "image_base64", "content_type": "image/jpeg", "data": download_photo(photo_id)},
+    }
+    if CHANNEL_URL:
+        body["link"] = CHANNEL_URL
+    res = http(f"{PIN_API}/pins", body, headers={"Authorization": f"Bearer {pin_token()}"}, timeout=120)
+    return f"https://www.pinterest.com/pin/{res['id']}/"
+
+
+def notify_owners(text):
+    for uid in ALLOWED:
+        try:
+            send(int(uid), text)
+        except Exception:
+            pass
+
+
+# --- Обработка кнопок кросспостинга ---
+def handle_crosspost_callback(cq, chat_id, msg, data):
+    key = (chat_id, msg.get("message_id"))
+
+    def answer(text=None):
+        try:
+            tg("answerCallbackQuery", callback_query_id=cq["id"], **({"text": text} if text else {}))
+        except Exception:
+            pass
+
+    if data == "xp_noop":
+        answer()
+        return
+    if data in ("xp_threads", "xp_pin"):  # кнопка под постом — готовим превью
+        platform = "threads" if data == "xp_threads" else "pinterest"
+        answer("Готовлю превью…")
+        source = tg_entities_to_html(msg.get("text"), msg.get("entities"))
+        try:
+            tg("sendChatAction", chat_id=chat_id, action="typing")
+            p = make_preview(platform, source, photos_for_post(chat_id, msg))
+            send_preview(chat_id, p, reply_to=msg.get("message_id"))
+        except Exception as e:
+            send(chat_id, f"❌ Не получилось подготовить превью: {htmlmod.escape(str(e)[:300])}", reply_to=msg.get("message_id"))
+        return
+
+    p = PREVIEWS.get(key) or preview_from_message(msg)
+    if not p:
+        answer("Не нашла данные превью — нажмите кнопку под постом ещё раз")
+        return
+    if data == "xp_cancel":
+        answer("Отменено")
+        PREVIEWS.pop(key, None)
+        try:
+            tg("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+        except Exception:
+            pass
+        return
+    if data == "xp_redo":
+        answer("Переписываю…")
+        try:
+            tg("sendChatAction", chat_id=chat_id, action="typing")
+            new_p = make_preview(p["platform"], p["source"], p.get("photos") or [],
+                                 extra="сделай заметно другой вариант: другой заход и формулировки")
+            send_preview(chat_id, new_p, reply_to=msg.get("message_id"))
+        except Exception as e:
+            send(chat_id, f"❌ Не получилось переписать: {htmlmod.escape(str(e)[:300])}")
+        return
+    if not p.get("photos") and p["platform"] == "pinterest":
+        answer("Для пина нужно фото — пришлите его ответом на превью")
+        return
+    answer("Публикую…")
+    try:
+        tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg["message_id"], reply_markup={"inline_keyboard": []})
+    except Exception:
+        pass
+    try:
+        if data == "xpub_t" and p["platform"] == "threads":
+            link = threads_publish(p["text"], p.get("tag", ""), p.get("photos") or [])
+            where = "Threads"
+        elif data.startswith("pb:") and p["platform"] == "pinterest":
+            link = pin_publish(data[3:], p["title"], p["desc"], p["alt"], p["photos"][0])
+            where = "Pinterest" + (" (sandbox — пин виден только вам)" if "sandbox" in PIN_API else "")
+        else:
+            return
+        PREVIEWS.pop(key, None)
+        send(chat_id, f"✅ Опубликовано в {where}" + (f"\n{link}" if link else ""), reply_to=msg.get("message_id"))
+        log(f"Кросспост в {where}: {link}")
+    except Exception as e:
+        try:
+            tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg["message_id"], reply_markup=preview_buttons(p))
+        except Exception:
+            pass
+        send(chat_id, f"❌ Не получилось опубликовать: {htmlmod.escape(str(e)[:400])}", reply_to=msg.get("message_id"))
+
+
+def handle_preview_photo_reply(chat_id, reply, group):
+    """Автор прислала фото ответом на превью — пересобираем превью с этими фото."""
+    p = PREVIEWS.get((chat_id, reply.get("message_id"))) or preview_from_message(reply)
+    if not p:
+        return False
+    photos = [m["photo"][-1]["file_id"] for m in group if "photo" in m]
+    photos += [m["document"]["file_id"] for m in group if m.get("document", {}).get("mime_type", "").startswith("image/")]
+    if not photos:
+        return False
+    p = {**p, "photos": photos[:10]}
+    send_preview(chat_id, p, reply_to=group[0]["message_id"])
+    return True
+
+
 def handle_callback(cq):
     """Нажатие на инлайн-кнопку под постом (стили правки, «Ещё вариант», «Свой вариант»)."""
     user_id = str(cq.get("from", {}).get("id", ""))
@@ -371,6 +840,9 @@ def handle_callback(cq):
             tg("answerCallbackQuery", callback_query_id=cq["id"], text="Доступ закрыт", show_alert=True)
         except Exception:
             pass
+        return
+    if data.startswith(("xp_", "xpub_", "pb:")):
+        handle_crosspost_callback(cq, chat_id, msg, data)
         return
     if data == "ei_custom":  # просим пользователя написать своё пожелание ответом на пост
         try:
@@ -406,7 +878,8 @@ def handle_callback(cq):
         return
     new_post = new_post.replace("<post>", "").replace("</post>", "").strip()
     if new_post:
-        send(chat_id, new_post, reply_to=msg.get("message_id"), buttons=True)
+        new_id = send(chat_id, new_post, reply_to=msg.get("message_id"), buttons=True)
+        remember_photos(chat_id, new_id, photos_for_post(chat_id, msg))
 
 
 def handle(group):
@@ -439,6 +912,10 @@ def handle(group):
         return
 
     reply = first.get("reply_to_message")
+    if (reply and reply.get("from", {}).get("is_bot")
+            and (reply.get("caption") or reply.get("text") or "").startswith(("🧵 Превью", "📌 Превью"))
+            and handle_preview_photo_reply(chat_id, reply, group)):
+        return
     if reply and (reply.get("text") or "").startswith(CUSTOM_PROMPT) and reply.get("reply_to_message"):
         reply = reply["reply_to_message"]  # ответ на подсказку «✍️ Свой вариант» — берём исходный пост
     is_edit = bool(reply and reply.get("from", {}).get("is_bot") and not any("photo" in m for m in group))
@@ -457,8 +934,10 @@ def handle(group):
                            reply_parameters={"message_id": first["message_id"], "allow_sending_without_reply": True})["message_id"]
         except Exception:
             pass
+    photos = []
     try:
         if is_edit:
+            photos = photos_for_post(chat_id, reply)
             original = tg_entities_to_html(reply.get("text"), reply.get("entities"))
             content = [{"type": "text", "text": f"Вот пост:\n\n{original}\n\nПерепиши его в стиле канала с учётом пожелания автора: {notes}\n\nЕсли автор дописала факты — используй их."}]
         else:
@@ -499,9 +978,11 @@ def handle(group):
         variants = [post.strip()]
     if len(variants) > 1:
         for i, v in enumerate(variants, 1):
-            send(chat_id, f"<b>Вариант {i}</b>\n\n{v}", reply_to=first["message_id"], buttons=True)
+            mid = send(chat_id, f"<b>Вариант {i}</b>\n\n{v}", reply_to=first["message_id"], buttons=True)
+            remember_photos(chat_id, mid, photos)
     else:
-        send(chat_id, variants[0], reply_to=first["message_id"], buttons=True)
+        mid = send(chat_id, variants[0], reply_to=first["message_id"], buttons=True)
+        remember_photos(chat_id, mid, photos)
     if note:
         send(chat_id, "💡 " + note)
 
@@ -563,6 +1044,8 @@ def main():
         log("ВНИМАНИЕ: не указан ANTHROPIC_API_KEY в config.txt")
     (HERE / "bot.pid").write_text(str(os.getpid()))
     log("Бот запущен, жду сообщения...")
+    log(f"Кросспостинг: Threads {'вкл' if THREADS_ON else 'выкл'}, Pinterest {'вкл' if PIN_ON else 'выкл'} ({PIN_API})")
+    threads_refresh_token()
     deadline = time.time() + POLL_SECONDS if POLL_SECONDS else None
     offset = None
     while deadline is None or time.time() < deadline:
