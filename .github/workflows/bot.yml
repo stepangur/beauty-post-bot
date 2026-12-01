@@ -55,3 +55,5 @@ jobs:
           PINTEREST_BOARD_ID: ${{ vars.PINTEREST_BOARD_ID }}
           PINTEREST_SANDBOX: ${{ vars.PINTEREST_SANDBOX }}
           CHANNEL_URL: ${{ vars.CHANNEL_URL }}
+          MAX_BOT_TOKEN: ${{ secrets.MAX_BOT_TOKEN }}
+          MAX_CHAT_ID: ${{ vars.MAX_CHAT_ID }}

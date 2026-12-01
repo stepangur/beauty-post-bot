@@ -23,12 +23,15 @@
   PINTEREST_BOARD_ID     - (необязательно) доска по умолчанию; без неё бот предложит выбрать доску
   PINTEREST_SANDBOX      - (необязательно) "1" — публиковать в sandbox (для Trial-доступа)
   CHANNEL_URL            - (необязательно) ссылка, которая ставится в пин, например https://t.me/xxx
+  MAX_BOT_TOKEN          - токен бота MAX (секрет); бот должен быть администратором канала MAX
+  MAX_CHAT_ID            - (необязательно) ID канала MAX; без него бот предложит выбрать канал
 """
 import base64
 import html as htmlmod
 import json
 import os
 import re
+import ssl
 import sys
 import time
 import urllib.error
@@ -71,7 +74,13 @@ PIN_REFRESH = os.environ.get("PINTEREST_REFRESH_TOKEN", "").strip()
 PIN_BOARD = os.environ.get("PINTEREST_BOARD_ID", "").strip()
 PIN_API = "https://api-sandbox.pinterest.com/v5" if os.environ.get("PINTEREST_SANDBOX", "").strip() == "1" else "https://api.pinterest.com/v5"
 CHANNEL_URL = os.environ.get("CHANNEL_URL", "").strip()
+MAX_TOKEN = os.environ.get("MAX_BOT_TOKEN", "").strip()
+MAX_CHAT = os.environ.get("MAX_CHAT_ID", "").strip()
+MAX_API = os.environ.get("MAX_API_URL", "").strip() or "https://platform-api2.max.ru"
+MAX_TEXT_LIMIT = 4000
+MAX_MAX_PHOTOS = 12  # MAX — до 12 вложений в сообщении
 THREADS_ON = bool(THREADS_TOKEN)
+MAX_ON = bool(MAX_TOKEN)
 PIN_ON = bool(PIN_TOKEN or (PIN_APP_ID and PIN_APP_SECRET and PIN_REFRESH))
 
 POST_BUTTONS = {
@@ -90,7 +99,7 @@ POST_BUTTONS = {
 }
 _xp_row = ([{"text": "🧵 В Threads", "callback_data": "xp_threads"}] if THREADS_ON else []) + (
     [{"text": "📌 В Pinterest", "callback_data": "xp_pin"}] if PIN_ON else []
-)
+) + ([{"text": "💬 В MAX", "callback_data": "xp_max"}] if MAX_ON else [])
 if _xp_row:
     POST_BUTTONS["inline_keyboard"].append(_xp_row)
 EDIT_INSTRUCTIONS = {
@@ -178,11 +187,11 @@ def tg_entities_to_html(text, entities):
     офсеты в UTF-16 code units) — используется, когда нажата инлайн-кнопка под постом."""
     text = text or ""
     if not entities:
-        return text
+        return htmlmod.escape(text, quote=False)
     u16 = text.encode("utf-16-le")
 
     def cut(a, b):
-        return u16[a * 2 : b * 2].decode("utf-16-le", errors="ignore")
+        return htmlmod.escape(u16[a * 2 : b * 2].decode("utf-16-le", errors="ignore"), quote=False)
 
     out, pos = [], 0
     for e in sorted(entities, key=lambda e: e["offset"]):
@@ -194,6 +203,8 @@ def tg_entities_to_html(text, entities):
         tag = _ENTITY_TAGS.get(e.get("type"))
         if tag:
             seg = f"<{tag}>{seg}</{tag}>"
+        elif e.get("type") == "text_link" and e.get("url"):
+            seg = f'<a href="{htmlmod.escape(e["url"])}">{seg}</a>'
         elif e.get("type") in ("blockquote", "expandable_blockquote"):
             seg = f"<blockquote>{seg}</blockquote>"
         out.append(seg)
@@ -484,7 +495,7 @@ def remember_photos(chat_id, message_id, photos):
     if message_id and photos:
         POST_PHOTOS.pop((chat_id, message_id), None)
         POST_PHOTOS[(chat_id, message_id)] = list(photos)[:MAX_POST_PHOTOS]
-        if THREADS_ON or PIN_ON:
+        if THREADS_ON or PIN_ON or MAX_ON:
             save_photo_state()
 
 
@@ -552,12 +563,28 @@ def adapt_for_pinterest(post_html, extra=""):
     return title[:100], desc[:500], alt[:500]
 
 
+def adapt_for_max(post_html, extra=""):
+    """В MAX уходит тот же пост, что и в канал (HTML). Claude нужен только для правок."""
+    post_html = strip_variant_header(post_html).strip()
+    if not extra:
+        return post_html
+    prompt = (f"Вот пост:\n\n{post_html}\n\nЗадача: {extra}.\nСохрани стиль канала и Telegram HTML-разметку "
+              f"(<b>, <i>, <blockquote>, <a>). Не длиннее {MAX_TEXT_LIMIT - 300} символов. Ответь только текстом поста.")
+    out = ask_claude([{"type": "text", "text": prompt}], search=False)
+    return out.replace("<post>", "").replace("</post>", "").strip()
+
+
 # --- Превью ---
 def preview_caption(p):
     n = len(p.get("photos") or [])
     if p["platform"] == "threads":
         head = f"🧵 Превью для Threads (фото: {n}, тема: {p.get('tag') or '—'})"
         body = htmlmod.escape(p["text"])
+    elif p["platform"] == "max":
+        head = f"💬 Превью для MAX (фото: {min(n, MAX_MAX_PHOTOS)})"
+        body = p["text"]
+        if len(html_to_plain(body)) > MAX_TEXT_LIMIT:
+            body += f"\n\n⚠️ Длиннее {MAX_TEXT_LIMIT} символов — MAX не примет, сократите через «✍️ Править»."
     else:
         head = f"📌 Превью для Pinterest (фото: {min(n, PIN_MAX_PHOTOS)})"
         body = (f"<b>Заголовок:</b> {htmlmod.escape(p['title'])}\n<b>Описание:</b> {htmlmod.escape(p['desc'])}\n"
@@ -572,6 +599,19 @@ def preview_buttons(p):
     rows = []
     if p["platform"] == "threads":
         rows.append([{"text": "✅ Опубликовать в Threads", "callback_data": "xpub_t"}])
+    elif p["platform"] == "max":
+        if MAX_CHAT:
+            rows.append([{"text": "✅ Опубликовать в MAX", "callback_data": f"mc:{MAX_CHAT}"}])
+        else:
+            try:
+                chats = max_channels()
+            except Exception as e:
+                log(f"MAX: не удалось получить каналы: {e}")
+                chats = []
+            for c in chats[:8]:
+                rows.append([{"text": f"💬 {(c.get('title') or str(c['chat_id']))[:40]}", "callback_data": f"mc:{c['chat_id']}"}])
+            if not chats:
+                rows.append([{"text": "⚠️ Каналы не найдены — сделайте бота админом канала MAX", "callback_data": "xp_noop"}])
     elif PIN_BOARD:
         rows.append([{"text": "✅ Опубликовать в Pinterest", "callback_data": f"pb:{PIN_BOARD}"}])
     else:
@@ -606,10 +646,14 @@ def send_preview(chat_id, p, reply_to=None):
 def preview_from_message(msg):
     """Восстанавливает превью из самого сообщения, если бот успел перезапуститься."""
     text = msg.get("caption") or msg.get("text") or ""
+    if text.startswith("💬"):  # для MAX нужна разметка — восстанавливаем HTML из entities
+        text = tg_entities_to_html(text, msg.get("caption_entities") or msg.get("entities"))
     photos = POST_PHOTOS.get((msg.get("chat", {}).get("id"), msg.get("message_id"))) or (
         [msg["photo"][-1]["file_id"]] if msg.get("photo") else [])
     head, _, body = text.partition("\n\n")
-    body = body.split("\n\n⚠️ Не нашла фото", 1)[0].split("\n\nЧтобы поправить", 1)[0]
+    body = re.split(r"\n\n(?:<i>)?(?:⚠️ Не нашла фото|⚠️ Длиннее|Чтобы поправить)", body, 1)[0]
+    if head.startswith("💬"):
+        return {"platform": "max", "text": body.strip(), "photos": photos, "source": body.strip()}
     if head.startswith("🧵"):
         m = re.search(r"тема: (.*?)\)", head)
         tag = m.group(1) if m and m.group(1) != "—" else ""
@@ -627,6 +671,8 @@ def make_preview(platform, source_html, photos, extra=""):
     p = {"platform": platform, "source": source_html, "photos": photos}
     if platform == "threads":
         p["text"], p["tag"] = adapt_for_threads(source_html, extra)
+    elif platform == "max":
+        p["text"] = adapt_for_max(source_html, extra)
     else:
         p["title"], p["desc"], p["alt"] = adapt_for_pinterest(source_html, extra)
     return p
@@ -634,6 +680,12 @@ def make_preview(platform, source_html, photos, extra=""):
 
 def edit_preview(p, instruction):
     """Правка превью по пожеланию автора. Готовый текст целиком ставится почти как есть."""
+    if p["platform"] == "max":
+        extra = (f"внеси правку автора: «{instruction}». Меняй только то, о чём просит автор, остальное оставь "
+                 "дословно. Если автор прислала готовый текст целиком — используй его дословно")
+        new_p = make_preview("max", p["text"], p.get("photos") or [], extra=extra)
+        new_p["source"] = p["source"]
+        return new_p
     if p["platform"] == "threads":
         current = p["text"]
     else:
@@ -814,6 +866,119 @@ def pin_publish(board_id, title, desc, alt, photo_ids):
     return f"https://www.pinterest.com/pin/{res['id']}/"
 
 
+# --- MAX ---
+_max_ssl = {"ctx": None}
+
+
+def _max_request(url, body=None, headers=None, method=None, timeout=60):
+    """Запрос к MAX. У platform-api2.max.ru сертификат Минцифры / неполная цепочка —
+    если стандартная проверка падает, повторяем без неё (так же сделано в putevka-autopost)."""
+    h = {"Authorization": MAX_TOKEN}
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=body, headers=h, method=method or ("POST" if body is not None else "GET"))
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=_max_ssl["ctx"]) as r:
+                raw = r.read()
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"MAX HTTP {e.code}: {e.read().decode(errors='replace')[:400]}") from None
+        except (ssl.SSLCertVerificationError, urllib.error.URLError) as e:
+            reason = e.reason if isinstance(e, urllib.error.URLError) else e
+            if attempt or _max_ssl["ctx"] is not None or not isinstance(reason, ssl.SSLCertVerificationError):
+                raise
+            log("MAX: сертификат не прошёл стандартную проверку — работаю без неё")
+            _max_ssl["ctx"] = ssl._create_unverified_context()
+
+
+def max_api(method, path, params=None, data=None):
+    url = f"{MAX_API}{path}" + (f"?{urllib.parse.urlencode(params)}" if params else "")
+    body = json.dumps(data).encode() if data is not None else None
+    return _max_request(url, body, {"Content-Type": "application/json"} if body else None, method=method)
+
+
+def max_check():
+    try:
+        me = max_api("GET", "/me")
+        log(f"MAX: бот {me.get('first_name')} (@{me.get('username')}), канал {MAX_CHAT or 'выбирается при публикации'}")
+        if not MAX_CHAT:
+            for c in max_channels():
+                log(f"MAX: доступен чат {c.get('chat_id')} ({c.get('type')}): {c.get('title')}")
+    except Exception as e:
+        log(f"MAX: проверка токена не прошла: {e}")
+
+
+def max_channels():
+    """Каналы и чаты, где состоит бот MAX (каналы — первыми). GET /chats отдаёт не всё,
+    поэтому дополнительно смотрим события bot_added в /updates."""
+    found = {}
+    try:
+        for c in max_api("GET", "/chats", {"count": 100}).get("chats", []):
+            if c.get("status", "active") == "active" and c.get("chat_id"):
+                found[c["chat_id"]] = c
+    except Exception as e:
+        log(f"MAX: /chats не ответил: {e}")
+    try:
+        ups = max_api("GET", "/updates", {"types": "bot_added", "timeout": 0, "limit": 100}).get("updates", [])
+        for u in ups:
+            cid = u.get("chat_id")
+            if cid and cid not in found:
+                try:
+                    found[cid] = max_api("GET", f"/chats/{cid}")
+                except Exception:
+                    found[cid] = {"chat_id": cid, "title": str(cid)}
+    except Exception as e:
+        log(f"MAX: /updates не ответил: {e}")
+    return sorted(found.values(), key=lambda c: c.get("type") != "channel")
+
+
+def max_upload_image(data):
+    up = max_api("POST", "/uploads", {"type": "image"})
+    boundary = uuid.uuid4().hex
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"data\"; filename=\"photo.jpg\"\r\n"
+            f"Content-Type: image/jpeg\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+    res = _max_request(up["url"], body, {"Content-Type": f"multipart/form-data; boundary={boundary}"}, timeout=120)
+    photos = res.get("photos") or {}
+    token = next(iter(photos.values()), {}).get("token") or res.get("token") or up.get("token")
+    if not token:
+        raise RuntimeError(f"MAX не вернул токен картинки: {str(res)[:200]}")
+    return token
+
+
+def to_max_html(post_html):
+    """Telegram HTML -> HTML MAX: убираем то, чего MAX не знает (спойлеры, кастомные эмодзи)."""
+    t = re.sub(r"<blockquote[^>]*>", "<blockquote>", post_html or "")
+    t = re.sub(r"</?(?:tg-spoiler|tg-emoji|span)[^>]*>", "", t)
+    return t.strip()
+
+
+def max_publish(chat_id, post_html, photo_ids):
+    text = to_max_html(post_html)
+    if len(html_to_plain(text)) > MAX_TEXT_LIMIT:
+        raise RuntimeError(f"текст длиннее {MAX_TEXT_LIMIT} символов — сократите через «✍️ Править»")
+    attachments = []
+    for fid in photo_ids[:MAX_MAX_PHOTOS]:
+        try:
+            attachments.append({"type": "image", "payload": {"token": max_upload_image(download_file_bytes(fid))}})
+        except Exception as e:
+            log(f"MAX: фото не загрузилось: {e}")
+    if photo_ids and not attachments:
+        raise RuntimeError("не удалось загрузить ни одного фото в MAX")
+    body = {"text": text, "format": "html"}
+    if attachments:
+        body["attachments"] = attachments
+    for delay in (0, 2, 4, 8, 15):  # MAX обрабатывает фото после загрузки — ждём attachment.not.ready
+        time.sleep(delay)
+        try:
+            res = max_api("POST", "/messages", {"chat_id": int(chat_id)}, body)
+            break
+        except RuntimeError as e:
+            if "attachment.not.ready" not in str(e) or delay == 15:
+                raise
+    msg = res.get("message", {})
+    return (msg.get("stat") or {}).get("url") or msg.get("url") or ""
+
+
 def notify_owners(text):
     for uid in ALLOWED:
         try:
@@ -835,8 +1000,8 @@ def handle_crosspost_callback(cq, chat_id, msg, data):
     if data == "xp_noop":
         answer()
         return
-    if data in ("xp_threads", "xp_pin"):  # кнопка под постом — готовим превью
-        platform = "threads" if data == "xp_threads" else "pinterest"
+    if data in ("xp_threads", "xp_pin", "xp_max"):  # кнопка под постом — готовим превью
+        platform = {"xp_threads": "threads", "xp_pin": "pinterest", "xp_max": "max"}[data]
         answer("Готовлю превью…")
         source = tg_entities_to_html(msg.get("text"), msg.get("entities"))
         try:
@@ -891,6 +1056,9 @@ def handle_crosspost_callback(cq, chat_id, msg, data):
         if data == "xpub_t" and p["platform"] == "threads":
             link = threads_publish(p["text"], p.get("tag", ""), p.get("photos") or [])
             where = "Threads"
+        elif data.startswith("mc:") and p["platform"] == "max":
+            link = max_publish(data[3:], p["text"], p.get("photos") or [])
+            where = "MAX"
         elif data.startswith("pb:") and p["platform"] == "pinterest":
             link = pin_publish(data[3:], p["title"], p["desc"], p["alt"], p["photos"])
             where = "Pinterest" + (" (sandbox — пин виден только вам)" if "sandbox" in PIN_API else "")
@@ -919,7 +1087,7 @@ def preview_for_reply(chat_id, reply):
         m = re.search(r"превью #(\d+)", text)
         key = (chat_id, int(m.group(1))) if m else None
         return key, PREVIEWS.get(key) if key else None
-    if text.startswith(("🧵 Превью", "📌 Превью")):
+    if text.startswith(("🧵 Превью", "📌 Превью", "💬 Превью")):
         key = (chat_id, reply.get("message_id"))
         return key, PREVIEWS.get(key) or preview_from_message(reply)
     return None, None
@@ -972,7 +1140,7 @@ def handle_callback(cq):
         except Exception:
             pass
         return
-    if data.startswith(("xp_", "xpub_", "pb:")):
+    if data.startswith(("xp_", "xpub_", "pb:", "mc:")):
         handle_crosspost_callback(cq, chat_id, msg, data)
         return
     if data == "ei_custom":  # просим пользователя написать своё пожелание ответом на пост
@@ -1174,9 +1342,12 @@ def main():
         log("ВНИМАНИЕ: не указан ANTHROPIC_API_KEY в config.txt")
     (HERE / "bot.pid").write_text(str(os.getpid()))
     log("Бот запущен, жду сообщения...")
-    log(f"Кросспостинг: Threads {'вкл' if THREADS_ON else 'выкл'}, Pinterest {'вкл' if PIN_ON else 'выкл'} ({PIN_API})")
+    log(f"Кросспостинг: Threads {'вкл' if THREADS_ON else 'выкл'}, Pinterest {'вкл' if PIN_ON else 'выкл'} ({PIN_API}), "
+        f"MAX {'вкл' if MAX_ON else 'выкл'}")
+    if MAX_ON:
+        max_check()
     threads_refresh_token()
-    if THREADS_ON or PIN_ON:
+    if THREADS_ON or PIN_ON or MAX_ON:
         load_photo_state()
     deadline = time.time() + POLL_SECONDS if POLL_SECONDS else None
     offset = None
