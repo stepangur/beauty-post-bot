@@ -67,6 +67,12 @@ MAX_IMAGES = 5  # сколько фото отдаём Claude для напис�
 MAX_POST_PHOTOS = 20  # сколько фото запоминаем для кросспостинга (Threads — карусель до 20)
 PIN_MAX_PHOTOS = 5  # Pinterest — пин-карусель до 5 фото
 VARIANT_SEP = "===ВАРИАНТ==="
+# «Свой пост»: автор присылает готовый пост, бот публикует его в выбранную сеть без правок и без Claude
+READY_BTN = "📤 Свой пост"
+READY_CMDS = ("/mypost", "/post")
+READY_PROMPT = "📤 Пришлите готовый пост ответом на это сообщение: текст (можно с форматированием) и фото. Опубликую без изменений."
+READY_NOTEXT = "🖼 Пост без текста (только фото)"
+MENU_KEYBOARD = {"keyboard": [[{"text": READY_BTN}]], "resize_keyboard": True, "is_persistent": True}
 
 THREADS_TOKEN = os.environ.get("THREADS_ACCESS_TOKEN", "").strip()
 THREADS_USER = os.environ.get("THREADS_USER_ID", "").strip()
@@ -331,12 +337,14 @@ HELP = (
     "можно просто нажать. Кнопка «Свой вариант» попросит написать правку текстом — для того, чего нет "
     "среди кнопок.\n"
     "Без фото тоже можно: просто пришлите заметки текстом.\n\n"
+    f"Кнопка «{READY_BTN}» внизу (или команда /mypost): пришлите уже готовый пост с фото — бот опубликует его "
+    "в выбранную сеть точно таким, каким вы его прислали, без правок.\n\n"
     "Чтобы обновить стиль по новому экспорту канала — пришлите файл result.json "
     "(Telegram Desktop → ⋮ у канала → Экспорт истории чата → JSON)."
 )
 
 
-def send(chat_id, text, reply_to=None, buttons=False):
+def send(chat_id, text, reply_to=None, buttons=False, markup=None):
     """Отправляет текст (длинный — кусками). Возвращает message_id последнего куска."""
     chunks = [text[i : i + 4000] for i in range(0, len(text), 4000)] or [""]
     last_id = None
@@ -346,6 +354,8 @@ def send(chat_id, text, reply_to=None, buttons=False):
             params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
         if buttons and i == len(chunks) - 1:  # кнопки только под последним куском длинного поста
             params["reply_markup"] = POST_BUTTONS
+        elif markup and i == len(chunks) - 1:
+            params["reply_markup"] = markup
         try:
             last_id = tg("sendMessage", **params)["message_id"]
         except RuntimeError:  # сломанная разметка — отправим как простой текст
@@ -1306,6 +1316,104 @@ def handle_preview_reply(chat_id, reply, group, notes):
     return True
 
 
+def ready_buttons():
+    row1, row2 = [], []
+    if THREADS_ON:
+        row1.append({"text": "🧵 Threads", "callback_data": "rp_th"})
+    if IG_ON:
+        row1.append({"text": "📷 Instagram", "callback_data": "rp_ig"})
+        row1.append({"text": "📱 Stories", "callback_data": "rp_igs"})
+    if MAX_ON:
+        row2.append({"text": "💬 MAX", "callback_data": "rp_max"})
+    if PIN_ON:
+        row2.append({"text": "📌 Pinterest", "callback_data": "rp_pin"})
+    return {"inline_keyboard": [r for r in (row1, row2) if r]}
+
+
+def handle_ready_post(chat_id, group, reply_to):
+    """Готовый пост от автора: показываем его же текстом с кнопками сетей, публикуем без правок."""
+    src = next((m for m in group if (m.get("caption") or m.get("text"))), None)
+    html = ""
+    if src:
+        html = tg_entities_to_html(src.get("caption") or src.get("text"), src.get("caption_entities") or src.get("entities"))
+    photos = [m["photo"][-1]["file_id"] for m in group if "photo" in m]
+    photos += [m["document"]["file_id"] for m in group if m.get("document", {}).get("mime_type", "").startswith("image/")]
+    photos = photos[:MAX_POST_PHOTOS]
+    if not html.strip() and not photos:
+        send(chat_id, "Не нашла ни текста, ни фото. Нажмите «" + READY_BTN + "» и пришлите готовый пост ещё раз.")
+        return
+    markup = ready_buttons()
+    if not markup["inline_keyboard"]:
+        send(chat_id, "Ни одна сеть не подключена — нет секретов кросспостинга.")
+        return
+    mid = send(chat_id, html if html.strip() else READY_NOTEXT, reply_to=reply_to, markup=markup)
+    remember_photos(chat_id, mid, photos)
+    send(chat_id, f"⬆️ Выберите, куда опубликовать. Текст уйдёт ровно таким, как вы прислали, фото: {len(photos)}.",
+         reply_to=mid)
+
+
+def publish_ready(target, html, plain, photos):
+    """Публикация готового поста без изменений. Если не помещается в лимит сети — ошибка, текст не трогаем."""
+    if target == "th":
+        if not THREADS_ON:
+            raise RuntimeError("Threads не подключён")
+        if threads_len(plain) > THREADS_LIMIT:
+            raise RuntimeError(f"текст длиннее лимита Threads ({THREADS_LIMIT} символов, эмодзи считаются как 4)")
+        return "Threads", threads_publish(plain, "", photos)
+    if target == "ig":
+        if not IG_ON:
+            raise RuntimeError("Instagram не подключён")
+        if len(plain) > IG_CAPTION_LIMIT:
+            raise RuntimeError(f"текст длиннее лимита подписи Instagram ({IG_CAPTION_LIMIT} символов)")
+        return "Instagram", ig_publish_post(plain, photos, "")
+    if target == "igs":
+        if not IG_ON:
+            raise RuntimeError("Instagram не подключён")
+        return "Instagram Stories", ig_publish_stories(photos)
+    if target == "max":
+        if not MAX_ON:
+            raise RuntimeError("MAX не подключён")
+        if not MAX_CHAT:
+            raise RuntimeError("не задана переменная MAX_CHAT_ID — бот не знает, в какой канал MAX публиковать")
+        return "MAX", max_publish(MAX_CHAT, html, photos)
+    if target == "pin":
+        if not PIN_ON:
+            raise RuntimeError("Pinterest не подключён")
+        if not PIN_BOARD:
+            raise RuntimeError("не задана переменная PINTEREST_BOARD_ID")
+        if not photos:
+            raise RuntimeError("для пина нужно фото")
+        title = plain.split("\n", 1)[0].strip()
+        if not title or len(title) > 100:
+            raise RuntimeError("для Pinterest первая строка поста — заголовок, он должен быть от 1 до 100 символов")
+        if len(plain) > 500:
+            raise RuntimeError("текст длиннее лимита описания Pinterest (500 символов)")
+        return "Pinterest" + (" (sandbox — пин виден только вам)" if "sandbox" in PIN_API else ""), \
+            pin_publish(PIN_BOARD, title, plain, title[:500], photos)
+    raise RuntimeError("неизвестная кнопка")
+
+
+def handle_ready_callback(cq, chat_id, msg, data):
+    try:
+        tg("answerCallbackQuery", callback_query_id=cq["id"], text="Публикую…")
+    except Exception:
+        pass
+    html = tg_entities_to_html(msg.get("text"), msg.get("entities"))
+    if html.startswith(READY_NOTEXT):
+        html = ""
+    plain = html_to_plain(html)
+    photos = photos_for_post(chat_id, msg)
+    if not plain and not photos:
+        send(chat_id, "❌ Не нашла текст и фото этого поста — пришлите его заново через «" + READY_BTN + "».")
+        return
+    try:
+        where, link = publish_ready(data[3:], html, plain, photos)
+        send(chat_id, f"✅ Опубликовано в {where}" + (f"\n{link}" if link else ""), reply_to=msg.get("message_id"))
+        log(f"Свой пост в {where}: {link}")
+    except Exception as e:
+        send(chat_id, f"❌ Не получилось опубликовать: {htmlmod.escape(str(e)[:400])}", reply_to=msg.get("message_id"))
+
+
 def handle_callback(cq):
     """Нажатие на инлайн-кнопку под постом (стили правки, «Ещё вариант», «Свой вариант»)."""
     user_id = str(cq.get("from", {}).get("id", ""))
@@ -1319,6 +1427,9 @@ def handle_callback(cq):
             tg("answerCallbackQuery", callback_query_id=cq["id"], text="Доступ закрыт", show_alert=True)
         except Exception:
             pass
+        return
+    if data.startswith("rp_"):
+        handle_ready_callback(cq, chat_id, msg, data)
         return
     if data.startswith(("xp_", "xpub_", "pb:", "mc:")):
         handle_crosspost_callback(cq, chat_id, msg, data)
@@ -1377,6 +1488,15 @@ def handle(group):
         return
     if notes.startswith("/start") or notes.startswith("/help"):
         send(chat_id, HELP)
+        tg("sendMessage", chat_id=chat_id, text=f"Кнопка «{READY_BTN}» теперь внизу экрана.", reply_markup=MENU_KEYBOARD)
+        return
+    if notes.strip() == READY_BTN or notes.strip().lower().split("@")[0] in READY_CMDS:
+        tg("sendMessage", chat_id=chat_id, text=READY_PROMPT,
+           reply_markup={"force_reply": True, "input_field_placeholder": "Готовый пост: текст и фото"})
+        return
+    ready_reply = next((m["reply_to_message"] for m in group if (m.get("reply_to_message", {}).get("text") or "").startswith(READY_PROMPT)), None)
+    if ready_reply:
+        handle_ready_post(chat_id, group, first["message_id"])
         return
 
     style_doc = next(
