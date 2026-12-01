@@ -1272,6 +1272,7 @@ def handle_crosspost_callback(cq, chat_id, msg, data):
         tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg["message_id"], reply_markup={"inline_keyboard": []})
     except Exception:
         pass
+    smid = status_start(chat_id, "⏳ Публикую… Это может занять до минуты, повторно кнопку не нажимайте.", reply_to=msg.get("message_id"))
     try:
         if data == "xpub_t" and p["platform"] == "threads":
             link = threads_publish(p["text"], p.get("tag", ""), p.get("photos") or [])
@@ -1289,11 +1290,14 @@ def handle_crosspost_callback(cq, chat_id, msg, data):
             link = pin_publish(data[3:], p["title"], p["desc"], p["alt"], p["photos"])
             where = "Pinterest" + (" (sandbox — пин виден только вам)" if "sandbox" in PIN_API else "")
         else:
+            status_end(chat_id, smid)
             return
         PREVIEWS.pop(key, None)
+        status_end(chat_id, smid)
         send(chat_id, f"✅ Опубликовано в {where}" + (f"\n{link}" if link else ""), reply_to=msg.get("message_id"))
         log(f"Кросспост в {where}: {link}")
     except Exception as e:
+        status_end(chat_id, smid)
         try:
             tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg["message_id"], reply_markup=preview_buttons(p))
         except Exception:
@@ -1482,6 +1486,22 @@ def publish_ready(target, html, plain, photos):
     raise RuntimeError("неизвестная кнопка")
 
 
+def status_start(chat_id, text, reply_to=None):
+    """Сообщение «⏳ Публикую…» сразу после нажатия — чтобы было видно, что публикация началась."""
+    try:
+        return send(chat_id, text, reply_to=reply_to)
+    except Exception:
+        return None
+
+
+def status_end(chat_id, mid):
+    if mid:
+        try:
+            tg("deleteMessage", chat_id=chat_id, message_id=mid)
+        except Exception:
+            pass
+
+
 def handle_ready_callback(cq, chat_id, msg, data):
     try:
         tg("answerCallbackQuery", callback_query_id=cq["id"], text="Публикую…")
@@ -1496,6 +1516,8 @@ def handle_ready_callback(cq, chat_id, msg, data):
         send(chat_id, "❌ Не нашла текст и фото этого поста — пришлите его заново.")
         return
     if data == "rp_all":
+        smid = status_start(chat_id, "⏳ Публикую в Instagram и MAX… Это займёт около минуты, повторно кнопку не нажимайте.",
+                            reply_to=msg.get("message_id"))
         names = {"ig": ("Instagram", IG_ON), "max": ("MAX", MAX_ON)}  # Threads и Pinterest требуют адаптации текста — отдельными кнопками
         lines = []
         for t, (name, on) in names.items():
@@ -1512,6 +1534,7 @@ def handle_ready_callback(cq, chat_id, msg, data):
             except Exception as e:
                 lines.append(f"❌ {name}: {htmlmod.escape(str(e)[:300])}")
                 log(f"Свой пост (везде): {name} не удалось: {e}")
+        status_end(chat_id, smid)
         send(chat_id, "Итог публикации:\n" + "\n".join(lines), reply_to=msg.get("message_id"))
         return
     pkey = (chat_id, msg.get("message_id"), data[3:])
@@ -1519,12 +1542,15 @@ def handle_ready_callback(cq, chat_id, msg, data):
         send(chat_id, "↩️ Этот пост уже опубликован в эту сеть, дубль не делаю." + (f"\n{PUBLISHED[pkey]}" if PUBLISHED[pkey] else ""),
              reply_to=msg.get("message_id"))
         return
+    smid = status_start(chat_id, "⏳ Публикую… Это может занять до минуты, повторно кнопку не нажимайте.", reply_to=msg.get("message_id"))
     try:
         where, link = publish_ready(data[3:], html, plain, photos)
         PUBLISHED[pkey] = link
+        status_end(chat_id, smid)
         send(chat_id, f"✅ Опубликовано в {where}" + (f"\n{link}" if link else ""), reply_to=msg.get("message_id"))
         log(f"Свой пост в {where}: {link}")
     except Exception as e:
+        status_end(chat_id, smid)
         send(chat_id, f"❌ Не получилось опубликовать: {htmlmod.escape(str(e)[:400])}", reply_to=msg.get("message_id"))
 
 
