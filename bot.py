@@ -941,6 +941,40 @@ def _ig_wait(container_id):
     raise RuntimeError("Instagram: фото слишком долго обрабатывается")
 
 
+def jpeg_info(data):
+    """Размеры и вес JPEG для диагностики качества (читаем заголовок SOF)."""
+    try:
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            m = data[i + 1]
+            if m in (0xC0, 0xC1, 0xC2):
+                h = int.from_bytes(data[i + 5:i + 7], "big")
+                w = int.from_bytes(data[i + 7:i + 9], "big")
+                return f"{w}x{h}, {len(data) // 1024} КБ"
+            if m == 0xFF:
+                i += 1
+                continue
+            i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
+    except Exception:
+        pass
+    return f"размер не определён, {len(data) // 1024} КБ"
+
+
+def _ig_log_result(media_id):
+    """В лог: какое фото Instagram реально отдаёт после публикации (для разбора качества)."""
+    try:
+        r = ig_call(media_id, {"fields": "media_type,media_url,children{media_url}"}, "GET")
+        url = r.get("media_url") or (((r.get("children") or {}).get("data") or [{}])[0]).get("media_url")
+        if url:
+            with urllib.request.urlopen(url, timeout=30) as resp:
+                log(f"Instagram: итоговое фото в Instagram — {jpeg_info(resp.read())}")
+    except Exception as e:
+        log(f"Instagram: не удалось проверить итоговое фото: {e}")
+
+
 def _ig_permalink(media_id):
     try:
         return ig_call(media_id, {"fields": "permalink"}, "GET").get("permalink", "")
@@ -958,7 +992,9 @@ def ig_publish_post(caption, photo_ids, tags=""):
     try:
         urls = []
         for fid in photo_ids:
-            url, path, sha = upload_public_image(download_file_bytes(fid))
+            data = download_file_bytes(fid)
+            log(f"Instagram: исходное фото — {jpeg_info(data)}")
+            url, path, sha = upload_public_image(data)
             uploaded.append((path, sha))
             urls.append(url)
         if len(urls) > 1:
@@ -971,6 +1007,7 @@ def ig_publish_post(caption, photo_ids, tags=""):
             cid = ig_call(f"{IG_USER}/media", {"image_url": urls[0], "caption": caption})["id"]
         _ig_wait(cid)
         mid = ig_call(f"{IG_USER}/media_publish", {"creation_id": cid})["id"]
+        _ig_log_result(mid)
         if tags and IG_HASHTAGS == "comment":
             try:
                 ig_call(f"{mid}/comments", {"message": tags})
