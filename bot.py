@@ -337,7 +337,7 @@ HELP = (
     "среди кнопок.\n"
     "Без фото тоже можно: просто пришлите заметки текстом.\n\n"
     "Любое присланное сообщение бот сначала спросит: «Сгенерировать пост» (как раньше) или «Опубликовать как есть» "
-    "— тогда он возьмёт ваш текст и фото без изменений и предложит выбрать сеть или опубликовать везде.\n\n"
+    "— тогда он возьмёт ваш текст и фото без изменений и предложит выбрать сеть: в Instagram и MAX пост уйдёт как есть, а для Threads сначала покажет превью с адаптацией текста (правка, «ещё вариант» и т.д.).\n\n"
     "Чтобы обновить стиль по новому экспорту канала — пришлите файл result.json "
     "(Telegram Desktop → ⋮ у канала → Экспорт истории чата → JSON)."
 )
@@ -1405,7 +1405,7 @@ def handle_choice_callback(cq, chat_id, msg, data):
 def ready_buttons():
     row1, row2 = [], []
     if THREADS_ON:
-        row1.append({"text": "🧵 Threads", "callback_data": "rp_th"})
+        row1.append({"text": "🧵 Threads", "callback_data": "xp_threads"})  # Threads: превью с адаптацией текста под его формат
     if IG_ON:
         row1.append({"text": "📷 Instagram", "callback_data": "rp_ig"})
         row1.append({"text": "📱 Stories", "callback_data": "rp_igs"})
@@ -1414,8 +1414,8 @@ def ready_buttons():
     if PIN_ON:
         row2.append({"text": "📌 Pinterest", "callback_data": "rp_pin"})
     rows = [r for r in (row1, row2) if r]
-    if sum(len(r) for r in rows) > 1:
-        rows.append([{"text": "🚀 Опубликовать везде (кроме Stories)", "callback_data": "rp_all"}])
+    if IG_ON and MAX_ON:
+        rows.append([{"text": "🚀 Опубликовать в Instagram и MAX", "callback_data": "rp_all"}])
     return {"inline_keyboard": rows}
 
 
@@ -1437,7 +1437,7 @@ def handle_ready_post(chat_id, group, reply_to):
         return
     mid = send(chat_id, html if html.strip() else READY_NOTEXT, reply_to=reply_to, markup=markup)
     remember_photos(chat_id, mid, photos)
-    send(chat_id, f"⬆️ Выберите сеть или «Опубликовать везде». Текст уйдёт ровно таким, как вы прислали, фото: {len(photos)}. "
+    send(chat_id, f"⬆️ Выберите сеть (Threads — сначала покажу превью с адаптацией текста) или «Опубликовать в Instagram и MAX». Текст уйдёт ровно таким, как вы прислали, фото: {len(photos)}. "
                   "Можно нажать несколько кнопок подряд.", reply_to=mid)
 
 
@@ -1496,7 +1496,7 @@ def handle_ready_callback(cq, chat_id, msg, data):
         send(chat_id, "❌ Не нашла текст и фото этого поста — пришлите его заново.")
         return
     if data == "rp_all":
-        names = {"th": ("Threads", THREADS_ON), "ig": ("Instagram", IG_ON), "max": ("MAX", MAX_ON), "pin": ("Pinterest", PIN_ON)}
+        names = {"ig": ("Instagram", IG_ON), "max": ("MAX", MAX_ON)}  # Threads и Pinterest требуют адаптации текста — отдельными кнопками
         lines = []
         for t, (name, on) in names.items():
             if not on:
