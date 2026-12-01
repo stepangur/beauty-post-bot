@@ -59,3 +59,4 @@ jobs:
           MAX_CHAT_ID: ${{ vars.MAX_CHAT_ID }}
           INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
           INSTAGRAM_USER_ID: ${{ secrets.INSTAGRAM_USER_ID || vars.INSTAGRAM_USER_ID }}
+          INSTAGRAM_HASHTAGS: ${{ vars.INSTAGRAM_HASHTAGS }}

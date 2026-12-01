@@ -27,6 +27,7 @@
   MAX_CHAT_ID            - (необязательно) ID канала MAX; без него бот предложит выбрать канал
   INSTAGRAM_ACCESS_TOKEN - токен системного пользователя Instagram API (секрет, не истекает)
   INSTAGRAM_USER_ID      - ID профессионального аккаунта Instagram (секрет или переменная)
+  INSTAGRAM_HASHTAGS     - (необязательно) "comment" (по умолчанию) — хэштеги первым комментарием, "off" — без хэштегов
 """
 import base64
 import html as htmlmod
@@ -84,6 +85,9 @@ MAX_MAX_PHOTOS = 12  # MAX — до 12 вложений в сообщении
 IG_TOKEN = os.environ.get("INSTAGRAM_ACCESS_TOKEN", "").strip()
 IG_USER = os.environ.get("INSTAGRAM_USER_ID", "").strip()
 IG_API = os.environ.get("INSTAGRAM_API_URL", "").strip() or "https://graph.facebook.com"
+# хэштеги: "comment" (по умолчанию) — первым комментарием к посту, "off" — не писать совсем
+IG_HASHTAGS = (os.environ.get("INSTAGRAM_HASHTAGS", "").strip().lower() or "comment")
+IG_TAGS_MARK = "Хэштеги (уйдут первым комментарием): "
 IG_CAPTION_LIMIT = 2200  # Instagram — подпись до 2200 символов
 IG_MAX_PHOTOS = 10  # карусель до 10 фото
 IG_STORY_MAX = 10  # сколько фото отправляем в сторис (каждое — отдельной сториз)
@@ -564,18 +568,24 @@ def adapt_for_instagram(post_html, extra=""):
         "- первая строка — цепляющий заголовок (её видно до «ещё»), дальше главное о продукте/месте, "
         "личное впечатление, если оно есть в посте, адрес и цены, если есть;\n"
         "- голос и стиль канала сохраняем, 1-3 эмодзи;\n"
-        "- в самом конце отдельной строкой 5-8 релевантных хэштегов;\n"
+        "- в подписи НЕТ хэштегов вообще;\n"
         "- не выдумывай фактов, которых нет в посте.\n"
         + (f"- дополнительно: {extra}\n" if extra else "")
-        + "\nОтветь только текстом подписи."
+        + ("\nОтветь строго в формате:\nTEXT: <подпись>\nTAGS: <5-8 релевантных хэштегов через пробел, каждый с #>"
+           if IG_HASHTAGS == "comment" else "\nОтветь только текстом подписи.")
     )
     for _ in range(2):
-        out = ask_claude([{"type": "text", "text": prompt}], search=False)
-        text = html_to_plain(out.replace("<post>", "").replace("</post>", ""))
+        out = ask_claude([{"type": "text", "text": prompt}], search=False).replace("<post>", "").replace("</post>", "")
+        text, tags = out, ""
+        if "TAGS:" in out:
+            text, tags = out.rsplit("TAGS:", 1)
+        text = html_to_plain(text.replace("TEXT:", "", 1))
+        text = re.sub(r"(?:\s*#[\w]+)+\s*$", "", text).strip()  # на случай, если модель всё же дописала хэштеги
+        tags = " ".join(re.findall(r"#\w+", tags))[:300] if IG_HASHTAGS == "comment" else ""
         if len(text) <= IG_CAPTION_LIMIT:
-            return text
+            return text, tags
         prompt += f"\n\nПрошлый вариант был слишком длинным ({len(text)} символов). Сократи сильнее."
-    return text[: IG_CAPTION_LIMIT - 1].rstrip(" ,.;:-") + "…"
+    return text[: IG_CAPTION_LIMIT - 1].rstrip(" ,.;:-") + "…", tags
 
 
 def adapt_for_pinterest(post_html, extra=""):
@@ -619,6 +629,8 @@ def preview_caption(p):
     elif p["platform"] == "instagram":
         head = f"📷 Превью для Instagram (фото: {min(n, IG_MAX_PHOTOS)})"
         body = htmlmod.escape(p["text"])
+        if p.get("tags"):
+            body += f"\n\n<b>{htmlmod.escape(IG_TAGS_MARK.strip())}</b> {htmlmod.escape(p['tags'])}"
         if len(p["text"]) > IG_CAPTION_LIMIT:
             body += f"\n\n⚠️ Длиннее {IG_CAPTION_LIMIT} символов — Instagram не примет, сократите через «✍️ Править»."
     elif p["platform"] == "instagram_story":
@@ -709,7 +721,9 @@ def preview_from_message(msg):
     if head.startswith("💬"):
         return {"platform": "max", "text": body.strip(), "photos": photos, "source": body.strip()}
     if head.startswith("📷"):
-        return {"platform": "instagram", "text": body.strip(), "photos": photos, "source": body.strip()}
+        cap, _, tags = body.partition("\n\n" + IG_TAGS_MARK)
+        return {"platform": "instagram", "text": cap.strip(), "tags": tags.strip(), "photos": photos,
+                "source": cap.strip()}
     if head.startswith("📱"):
         return {"platform": "instagram_story", "photos": photos, "source": ""}
     if head.startswith("🧵"):
@@ -732,7 +746,7 @@ def make_preview(platform, source_html, photos, extra=""):
     elif platform == "max":
         p["text"] = adapt_for_max(source_html, extra)
     elif platform == "instagram":
-        p["text"] = adapt_for_instagram(source_html, extra)
+        p["text"], p["tags"] = adapt_for_instagram(source_html, extra)
     elif platform == "instagram_story":
         pass  # у сториз нет текста — только фото
     else:
@@ -750,8 +764,10 @@ def edit_preview(p, instruction):
         return new_p
     if p["platform"] == "instagram_story":
         return p
-    if p["platform"] in ("threads", "instagram"):
+    if p["platform"] == "threads":
         current = p["text"]
+    elif p["platform"] == "instagram":
+        current = p["text"] + (f"\n\nХэштеги: {p['tags']}" if p.get("tags") else "")
     else:
         current = f"Заголовок: {p['title']}\nОписание: {p['desc']}\nAlt: {p['alt']}"
     combined = f"{p['source']}\n\nТЕКУЩАЯ ВЕРСИЯ ДЛЯ ПЛОЩАДКИ (её и правим):\n{current}"
@@ -922,7 +938,7 @@ def _ig_permalink(media_id):
         return ""
 
 
-def ig_publish_post(caption, photo_ids):
+def ig_publish_post(caption, photo_ids, tags=""):
     photo_ids = list(photo_ids)[:IG_MAX_PHOTOS]
     if not photo_ids:
         raise RuntimeError("для поста в Instagram нужно фото — пришлите его ответом на превью")
@@ -945,6 +961,13 @@ def ig_publish_post(caption, photo_ids):
             cid = ig_call(f"{IG_USER}/media", {"image_url": urls[0], "caption": caption})["id"]
         _ig_wait(cid)
         mid = ig_call(f"{IG_USER}/media_publish", {"creation_id": cid})["id"]
+        if tags and IG_HASHTAGS == "comment":
+            try:
+                ig_call(f"{mid}/comments", {"message": tags})
+            except Exception as e:  # пост уже вышел — не валим публикацию, просто сообщаем
+                log(f"Instagram: не удалось добавить комментарий с хэштегами: {e}")
+                notify_owners("⚠️ Пост в Instagram опубликован, но комментарий с хэштегами не добавился: "
+                              f"{htmlmod.escape(str(e)[:300])}")
         return _ig_permalink(mid)
     finally:
         for path, sha in uploaded:
@@ -1208,7 +1231,7 @@ def handle_crosspost_callback(cq, chat_id, msg, data):
             link = threads_publish(p["text"], p.get("tag", ""), p.get("photos") or [])
             where = "Threads"
         elif data == "xpub_ig" and p["platform"] == "instagram":
-            link = ig_publish_post(p["text"], p.get("photos") or [])
+            link = ig_publish_post(p["text"], p.get("photos") or [], p.get("tags", ""))
             where = "Instagram"
         elif data == "xpub_igs" and p["platform"] == "instagram_story":
             link = ig_publish_stories(p.get("photos") or [])
