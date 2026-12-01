@@ -25,6 +25,8 @@
   CHANNEL_URL            - (необязательно) ссылка, которая ставится в пин, например https://t.me/xxx
   MAX_BOT_TOKEN          - токен бота MAX (секрет); бот должен быть администратором канала MAX
   MAX_CHAT_ID            - (необязательно) ID канала MAX; без него бот предложит выбрать канал
+  INSTAGRAM_ACCESS_TOKEN - токен системного пользователя Instagram API (секрет, не истекает)
+  INSTAGRAM_USER_ID      - ID профессионального аккаунта Instagram (секрет или переменная)
 """
 import base64
 import html as htmlmod
@@ -79,8 +81,15 @@ MAX_CHAT = os.environ.get("MAX_CHAT_ID", "").strip()
 MAX_API = os.environ.get("MAX_API_URL", "").strip() or "https://platform-api2.max.ru"
 MAX_TEXT_LIMIT = 4000
 MAX_MAX_PHOTOS = 12  # MAX — до 12 вложений в сообщении
+IG_TOKEN = os.environ.get("INSTAGRAM_ACCESS_TOKEN", "").strip()
+IG_USER = os.environ.get("INSTAGRAM_USER_ID", "").strip()
+IG_API = os.environ.get("INSTAGRAM_API_URL", "").strip() or "https://graph.facebook.com"
+IG_CAPTION_LIMIT = 2200  # Instagram — подпись до 2200 символов
+IG_MAX_PHOTOS = 10  # карусель до 10 фото
+IG_STORY_MAX = 10  # сколько фото отправляем в сторис (каждое — отдельной сториз)
 THREADS_ON = bool(THREADS_TOKEN)
 MAX_ON = bool(MAX_TOKEN)
+IG_ON = bool(IG_TOKEN and IG_USER)
 PIN_ON = bool(PIN_TOKEN or (PIN_APP_ID and PIN_APP_SECRET and PIN_REFRESH))
 
 POST_BUTTONS = {
@@ -102,6 +111,9 @@ _xp_row = ([{"text": "🧵 В Threads", "callback_data": "xp_threads"}] if THREA
 ) + ([{"text": "💬 В MAX", "callback_data": "xp_max"}] if MAX_ON else [])
 if _xp_row:
     POST_BUTTONS["inline_keyboard"].append(_xp_row)
+if IG_ON:
+    POST_BUTTONS["inline_keyboard"].append([{"text": "📷 В Instagram", "callback_data": "xp_ig"},
+                                            {"text": "📱 В Stories", "callback_data": "xp_igs"}])
 EDIT_INSTRUCTIONS = {
     "ei_short": "сделай его короче, убери не самое важное",
     "ei_detailed": "сделай его подробнее, добавь больше деталей о продукте/месте (если нужно уточнить факты — поищи их в интернете)",
@@ -495,7 +507,7 @@ def remember_photos(chat_id, message_id, photos):
     if message_id and photos:
         POST_PHOTOS.pop((chat_id, message_id), None)
         POST_PHOTOS[(chat_id, message_id)] = list(photos)[:MAX_POST_PHOTOS]
-        if THREADS_ON or PIN_ON or MAX_ON:
+        if THREADS_ON or PIN_ON or MAX_ON or IG_ON:
             save_photo_state()
 
 
@@ -542,6 +554,30 @@ def adapt_for_threads(post_html, extra=""):
     return text + "…", tag
 
 
+def adapt_for_instagram(post_html, extra=""):
+    plain = html_to_plain(strip_variant_header(post_html))
+    prompt = (
+        f"Вот пост из Telegram-канала:\n\n{plain}\n\n"
+        "Адаптируй его в подпись к посту в Instagram. Требования:\n"
+        "- обычный текст, БЕЗ HTML-тегов и без markdown, абзацы разделяй пустой строкой;\n"
+        "- строго не длиннее 1800 символов;\n"
+        "- первая строка — цепляющий заголовок (её видно до «ещё»), дальше главное о продукте/месте, "
+        "личное впечатление, если оно есть в посте, адрес и цены, если есть;\n"
+        "- голос и стиль канала сохраняем, 1-3 эмодзи;\n"
+        "- в самом конце отдельной строкой 5-8 релевантных хэштегов;\n"
+        "- не выдумывай фактов, которых нет в посте.\n"
+        + (f"- дополнительно: {extra}\n" if extra else "")
+        + "\nОтветь только текстом подписи."
+    )
+    for _ in range(2):
+        out = ask_claude([{"type": "text", "text": prompt}], search=False)
+        text = html_to_plain(out.replace("<post>", "").replace("</post>", ""))
+        if len(text) <= IG_CAPTION_LIMIT:
+            return text
+        prompt += f"\n\nПрошлый вариант был слишком длинным ({len(text)} символов). Сократи сильнее."
+    return text[: IG_CAPTION_LIMIT - 1].rstrip(" ,.;:-") + "…"
+
+
 def adapt_for_pinterest(post_html, extra=""):
     plain = html_to_plain(strip_variant_header(post_html))
     prompt = (
@@ -580,6 +616,15 @@ def preview_caption(p):
     if p["platform"] == "threads":
         head = f"🧵 Превью для Threads (фото: {n}, тема: {p.get('tag') or '—'})"
         body = htmlmod.escape(p["text"])
+    elif p["platform"] == "instagram":
+        head = f"📷 Превью для Instagram (фото: {min(n, IG_MAX_PHOTOS)})"
+        body = htmlmod.escape(p["text"])
+        if len(p["text"]) > IG_CAPTION_LIMIT:
+            body += f"\n\n⚠️ Длиннее {IG_CAPTION_LIMIT} символов — Instagram не примет, сократите через «✍️ Править»."
+    elif p["platform"] == "instagram_story":
+        head = f"📱 Превью для Instagram Stories (фото: {min(n, IG_STORY_MAX)})"
+        body = ("Каждое фото уйдёт отдельной сториз. Через API нельзя добавить текст, стикеры, музыку и ссылки — "
+                "это будет просто фото.")
     elif p["platform"] == "max":
         head = f"💬 Превью для MAX (фото: {min(n, MAX_MAX_PHOTOS)})"
         body = p["text"]
@@ -591,7 +636,10 @@ def preview_caption(p):
                 f"<b>Alt:</b> {htmlmod.escape(p['alt'])}")
     if not n:
         body += "\n\n⚠️ Не нашла фото к посту — пришлите фото ответом на это сообщение."
-    body += "\n\n<i>Чтобы поправить — ответьте на это сообщение текстом или нажмите «✍️ Править».</i>"
+    if p["platform"] == "instagram_story":
+        body += "\n\n<i>Чтобы заменить фото — ответьте на это сообщение фотографиями.</i>"
+    else:
+        body += "\n\n<i>Чтобы поправить — ответьте на это сообщение текстом или нажмите «✍️ Править».</i>"
     return f"{head}\n\n{body}"
 
 
@@ -599,6 +647,12 @@ def preview_buttons(p):
     rows = []
     if p["platform"] == "threads":
         rows.append([{"text": "✅ Опубликовать в Threads", "callback_data": "xpub_t"}])
+    elif p["platform"] == "instagram":
+        rows.append([{"text": "✅ Опубликовать в Instagram", "callback_data": "xpub_ig"}])
+    elif p["platform"] == "instagram_story":
+        rows.append([{"text": "✅ Опубликовать в Stories", "callback_data": "xpub_igs"}])
+        rows.append([{"text": "❌ Отмена", "callback_data": "xp_cancel"}])
+        return {"inline_keyboard": rows}
     elif p["platform"] == "max":
         if MAX_CHAT:
             rows.append([{"text": "✅ Опубликовать в MAX", "callback_data": f"mc:{MAX_CHAT}"}])
@@ -651,9 +705,13 @@ def preview_from_message(msg):
     photos = POST_PHOTOS.get((msg.get("chat", {}).get("id"), msg.get("message_id"))) or (
         [msg["photo"][-1]["file_id"]] if msg.get("photo") else [])
     head, _, body = text.partition("\n\n")
-    body = re.split(r"\n\n(?:<i>)?(?:⚠️ Не нашла фото|⚠️ Длиннее|Чтобы поправить)", body, 1)[0]
+    body = re.split(r"\n\n(?:<i>)?(?:⚠️ Не нашла фото|⚠️ Длиннее|Чтобы поправить|Чтобы заменить)", body, 1)[0]
     if head.startswith("💬"):
         return {"platform": "max", "text": body.strip(), "photos": photos, "source": body.strip()}
+    if head.startswith("📷"):
+        return {"platform": "instagram", "text": body.strip(), "photos": photos, "source": body.strip()}
+    if head.startswith("📱"):
+        return {"platform": "instagram_story", "photos": photos, "source": ""}
     if head.startswith("🧵"):
         m = re.search(r"тема: (.*?)\)", head)
         tag = m.group(1) if m and m.group(1) != "—" else ""
@@ -673,6 +731,10 @@ def make_preview(platform, source_html, photos, extra=""):
         p["text"], p["tag"] = adapt_for_threads(source_html, extra)
     elif platform == "max":
         p["text"] = adapt_for_max(source_html, extra)
+    elif platform == "instagram":
+        p["text"] = adapt_for_instagram(source_html, extra)
+    elif platform == "instagram_story":
+        pass  # у сториз нет текста — только фото
     else:
         p["title"], p["desc"], p["alt"] = adapt_for_pinterest(source_html, extra)
     return p
@@ -686,7 +748,9 @@ def edit_preview(p, instruction):
         new_p = make_preview("max", p["text"], p.get("photos") or [], extra=extra)
         new_p["source"] = p["source"]
         return new_p
-    if p["platform"] == "threads":
+    if p["platform"] == "instagram_story":
+        return p
+    if p["platform"] in ("threads", "instagram"):
         current = p["text"]
     else:
         current = f"Заголовок: {p['title']}\nОписание: {p['desc']}\nAlt: {p['alt']}"
@@ -816,6 +880,92 @@ def threads_publish(text, tag, photo_ids):
             return http(f"{TH_API}/{mid}?fields=permalink&access_token={THREADS_TOKEN}", timeout=30).get("permalink", "")
         except Exception:
             return ""
+    finally:
+        for path, sha in uploaded:
+            delete_public_image(path, sha)
+
+
+# --- Instagram API (Graph API, токен системного пользователя — не истекает) ---
+def ig_call(path, params=None, method="POST"):
+    prm = {**(params or {}), "access_token": IG_TOKEN}
+    if method == "GET":
+        return http(f"{IG_API}/{path}?{urllib.parse.urlencode(prm)}", timeout=60)
+    return http_form(f"{IG_API}/{path}", prm)
+
+
+def ig_check():
+    try:
+        me = ig_call(IG_USER, {"fields": "username"}, "GET")
+        log(f"Instagram: аккаунт @{me.get('username')} (id {IG_USER})")
+    except Exception as e:
+        log(f"Instagram: токен или ID не работают: {e}")
+        notify_owners("⚠️ Instagram: токен или ID аккаунта не работают — проверьте секреты INSTAGRAM_ACCESS_TOKEN "
+                      f"и INSTAGRAM_USER_ID.\n{htmlmod.escape(str(e)[:300])}")
+
+
+def _ig_wait(container_id):
+    for _ in range(40):
+        st = ig_call(container_id, {"fields": "status_code,status"}, "GET")
+        code = st.get("status_code")
+        if code == "FINISHED":
+            return
+        if code in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Instagram: контейнер {code}: {st.get('status', '')}")
+        time.sleep(3)
+    raise RuntimeError("Instagram: фото слишком долго обрабатывается")
+
+
+def _ig_permalink(media_id):
+    try:
+        return ig_call(media_id, {"fields": "permalink"}, "GET").get("permalink", "")
+    except Exception:
+        return ""
+
+
+def ig_publish_post(caption, photo_ids):
+    photo_ids = list(photo_ids)[:IG_MAX_PHOTOS]
+    if not photo_ids:
+        raise RuntimeError("для поста в Instagram нужно фото — пришлите его ответом на превью")
+    if len(caption) > IG_CAPTION_LIMIT:
+        raise RuntimeError(f"подпись длиннее {IG_CAPTION_LIMIT} символов — сократите через «✍️ Править»")
+    uploaded = []
+    try:
+        urls = []
+        for fid in photo_ids:
+            url, path, sha = upload_public_image(download_file_bytes(fid))
+            uploaded.append((path, sha))
+            urls.append(url)
+        if len(urls) > 1:
+            children = [ig_call(f"{IG_USER}/media", {"image_url": u, "is_carousel_item": "true"})["id"] for u in urls]
+            for c in children:
+                _ig_wait(c)
+            cid = ig_call(f"{IG_USER}/media", {"media_type": "CAROUSEL", "children": ",".join(children),
+                                               "caption": caption})["id"]
+        else:
+            cid = ig_call(f"{IG_USER}/media", {"image_url": urls[0], "caption": caption})["id"]
+        _ig_wait(cid)
+        mid = ig_call(f"{IG_USER}/media_publish", {"creation_id": cid})["id"]
+        return _ig_permalink(mid)
+    finally:
+        for path, sha in uploaded:
+            delete_public_image(path, sha)
+
+
+def ig_publish_stories(photo_ids):
+    photo_ids = list(photo_ids)[:IG_STORY_MAX]
+    if not photo_ids:
+        raise RuntimeError("для сториз нужно фото — пришлите его ответом на превью")
+    uploaded = []
+    link = ""
+    try:
+        for fid in photo_ids:
+            url, path, sha = upload_public_image(download_file_bytes(fid))
+            uploaded.append((path, sha))
+            cid = ig_call(f"{IG_USER}/media", {"media_type": "STORIES", "image_url": url})["id"]
+            _ig_wait(cid)
+            mid = ig_call(f"{IG_USER}/media_publish", {"creation_id": cid})["id"]
+            link = link or _ig_permalink(mid)
+        return link
     finally:
         for path, sha in uploaded:
             delete_public_image(path, sha)
@@ -1000,8 +1150,9 @@ def handle_crosspost_callback(cq, chat_id, msg, data):
     if data == "xp_noop":
         answer()
         return
-    if data in ("xp_threads", "xp_pin", "xp_max"):  # кнопка под постом — готовим превью
-        platform = {"xp_threads": "threads", "xp_pin": "pinterest", "xp_max": "max"}[data]
+    if data in ("xp_threads", "xp_pin", "xp_max", "xp_ig", "xp_igs"):  # кнопка под постом — готовим превью
+        platform = {"xp_threads": "threads", "xp_pin": "pinterest", "xp_max": "max", "xp_ig": "instagram",
+                    "xp_igs": "instagram_story"}[data]
         answer("Готовлю превью…")
         source = tg_entities_to_html(msg.get("text"), msg.get("entities"))
         try:
@@ -1044,8 +1195,8 @@ def handle_crosspost_callback(cq, chat_id, msg, data):
         except Exception as e:
             send(chat_id, f"❌ Не получилось переписать: {htmlmod.escape(str(e)[:300])}")
         return
-    if not p.get("photos") and p["platform"] == "pinterest":
-        answer("Для пина нужно фото — пришлите его ответом на превью")
+    if not p.get("photos") and p["platform"] in ("pinterest", "instagram", "instagram_story"):
+        answer("Нужно фото — пришлите его ответом на превью")
         return
     answer("Публикую…")
     try:
@@ -1056,6 +1207,12 @@ def handle_crosspost_callback(cq, chat_id, msg, data):
         if data == "xpub_t" and p["platform"] == "threads":
             link = threads_publish(p["text"], p.get("tag", ""), p.get("photos") or [])
             where = "Threads"
+        elif data == "xpub_ig" and p["platform"] == "instagram":
+            link = ig_publish_post(p["text"], p.get("photos") or [])
+            where = "Instagram"
+        elif data == "xpub_igs" and p["platform"] == "instagram_story":
+            link = ig_publish_stories(p.get("photos") or [])
+            where = "Instagram Stories"
         elif data.startswith("mc:") and p["platform"] == "max":
             link = max_publish(data[3:], p["text"], p.get("photos") or [])
             where = "MAX"
@@ -1087,7 +1244,7 @@ def preview_for_reply(chat_id, reply):
         m = re.search(r"превью #(\d+)", text)
         key = (chat_id, int(m.group(1))) if m else None
         return key, PREVIEWS.get(key) if key else None
-    if text.startswith(("🧵 Превью", "📌 Превью", "💬 Превью")):
+    if text.startswith(("🧵 Превью", "📌 Превью", "💬 Превью", "📷 Превью", "📱 Превью")):
         key = (chat_id, reply.get("message_id"))
         return key, PREVIEWS.get(key) or preview_from_message(reply)
     return None, None
@@ -1343,11 +1500,13 @@ def main():
     (HERE / "bot.pid").write_text(str(os.getpid()))
     log("Бот запущен, жду сообщения...")
     log(f"Кросспостинг: Threads {'вкл' if THREADS_ON else 'выкл'}, Pinterest {'вкл' if PIN_ON else 'выкл'} ({PIN_API}), "
-        f"MAX {'вкл' if MAX_ON else 'выкл'}")
+        f"MAX {'вкл' if MAX_ON else 'выкл'}, Instagram {'вкл' if IG_ON else 'выкл'}")
     if MAX_ON:
         max_check()
+    if IG_ON:
+        ig_check()
     threads_refresh_token()
-    if THREADS_ON or PIN_ON or MAX_ON:
+    if THREADS_ON or PIN_ON or MAX_ON or IG_ON:
         load_photo_state()
     deadline = time.time() + POLL_SECONDS if POLL_SECONDS else None
     offset = None
