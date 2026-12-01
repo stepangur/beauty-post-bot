@@ -67,12 +67,10 @@ MAX_IMAGES = 5  # сколько фото отдаём Claude для напис�
 MAX_POST_PHOTOS = 20  # сколько фото запоминаем для кросспостинга (Threads — карусель до 20)
 PIN_MAX_PHOTOS = 5  # Pinterest — пин-карусель до 5 фото
 VARIANT_SEP = "===ВАРИАНТ==="
-# «Свой пост»: автор присылает готовый пост, бот публикует его в выбранную сеть без правок и без Claude
-READY_BTN = "📤 Свой пост"
-READY_CMDS = ("/mypost", "/post")
-READY_PROMPT = "📤 Пришлите готовый пост ответом на это сообщение: текст (можно с форматированием) и фото. Опубликую без изменений."
+# Новое сообщение автора -> выбор: сгенерировать пост или опубликовать как есть (без Claude и правок)
 READY_NOTEXT = "🖼 Пост без текста (только фото)"
-MENU_KEYBOARD = {"keyboard": [[{"text": READY_BTN}]], "resize_keyboard": True, "is_persistent": True}
+CHOICE_TEXT = "Что сделать с этим постом?"
+PENDING = {}  # (chat_id, message_id выбора) -> сообщения автора, пока не нажали «Сгенерировать/Опубликовать»
 
 THREADS_TOKEN = os.environ.get("THREADS_ACCESS_TOKEN", "").strip()
 THREADS_USER = os.environ.get("THREADS_USER_ID", "").strip()
@@ -337,8 +335,8 @@ HELP = (
     "можно просто нажать. Кнопка «Свой вариант» попросит написать правку текстом — для того, чего нет "
     "среди кнопок.\n"
     "Без фото тоже можно: просто пришлите заметки текстом.\n\n"
-    f"Кнопка «{READY_BTN}» внизу (или команда /mypost): пришлите уже готовый пост с фото — бот опубликует его "
-    "в выбранную сеть точно таким, каким вы его прислали, без правок.\n\n"
+    "Любое присланное сообщение бот сначала спросит: «Сгенерировать пост» (как раньше) или «Опубликовать как есть» "
+    "— тогда он возьмёт ваш текст и фото без изменений и предложит выбрать сеть или опубликовать везде.\n\n"
     "Чтобы обновить стиль по новому экспорту канала — пришлите файл result.json "
     "(Telegram Desktop → ⋮ у канала → Экспорт истории чата → JSON)."
 )
@@ -1353,6 +1351,56 @@ def handle_preview_reply(chat_id, reply, group, notes):
     return True
 
 
+def ask_choice(chat_id, group, reply_to, has_photo):
+    """Новое сообщение автора: спрашиваем, генерировать пост или публиковать как есть."""
+    markup = {"inline_keyboard": [[{"text": "✨ Сгенерировать пост", "callback_data": "ch_gen"},
+                                   {"text": "📤 Опубликовать как есть", "callback_data": "ch_pub"}]]}
+    mid = send(chat_id, CHOICE_TEXT, reply_to=reply_to, markup=markup)
+    PENDING[(chat_id, mid)] = group
+    photos = [m["photo"][-1]["file_id"] for m in group if "photo" in m]
+    photos += [m["document"]["file_id"] for m in group if m.get("document", {}).get("mime_type", "").startswith("image/")]
+    remember_photos(chat_id, mid, photos[:MAX_POST_PHOTOS])
+
+
+def group_from_state(chat_id, msg):
+    """Если бот перезапустился и PENDING потерян — собираем сообщения автора из reply_to и сохранённых фото."""
+    src = msg.get("reply_to_message")
+    if not src:
+        return None
+    photos = POST_PHOTOS.get((chat_id, msg.get("message_id"))) or []
+    first = dict(src)
+    for k in ("photo", "document"):
+        first.pop(k, None)
+    group = []
+    for i, fid in enumerate(photos):
+        m = dict(first) if i == 0 else {"chat": src.get("chat"), "message_id": src.get("message_id"), "from": src.get("from")}
+        m["photo"] = [{"file_id": fid}]
+        group.append(m)
+    return group or [src]
+
+
+def handle_choice_callback(cq, chat_id, msg, data):
+    def answer(text=None):
+        try:
+            tg("answerCallbackQuery", callback_query_id=cq["id"], **({"text": text} if text else {}))
+        except Exception:
+            pass
+
+    group = PENDING.pop((chat_id, msg.get("message_id")), None) or group_from_state(chat_id, msg)
+    if not group:
+        answer("Не нашла исходное сообщение — пришлите пост ещё раз")
+        return
+    answer("Генерирую…" if data == "ch_gen" else "Готовлю публикацию…")
+    try:
+        tg("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+    except Exception:
+        pass
+    if data == "ch_gen":
+        handle(group, force_gen=True)
+    else:
+        handle_ready_post(chat_id, group, group[0]["message_id"])
+
+
 def ready_buttons():
     row1, row2 = [], []
     if THREADS_ON:
@@ -1364,7 +1412,10 @@ def ready_buttons():
         row2.append({"text": "💬 MAX", "callback_data": "rp_max"})
     if PIN_ON:
         row2.append({"text": "📌 Pinterest", "callback_data": "rp_pin"})
-    return {"inline_keyboard": [r for r in (row1, row2) if r]}
+    rows = [r for r in (row1, row2) if r]
+    if sum(len(r) for r in rows) > 1:
+        rows.append([{"text": "🚀 Опубликовать везде (кроме Stories)", "callback_data": "rp_all"}])
+    return {"inline_keyboard": rows}
 
 
 def handle_ready_post(chat_id, group, reply_to):
@@ -1377,7 +1428,7 @@ def handle_ready_post(chat_id, group, reply_to):
     photos += [m["document"]["file_id"] for m in group if m.get("document", {}).get("mime_type", "").startswith("image/")]
     photos = photos[:MAX_POST_PHOTOS]
     if not html.strip() and not photos:
-        send(chat_id, "Не нашла ни текста, ни фото. Нажмите «" + READY_BTN + "» и пришлите готовый пост ещё раз.")
+        send(chat_id, "Не нашла ни текста, ни фото — пришлите пост ещё раз.")
         return
     markup = ready_buttons()
     if not markup["inline_keyboard"]:
@@ -1385,8 +1436,8 @@ def handle_ready_post(chat_id, group, reply_to):
         return
     mid = send(chat_id, html if html.strip() else READY_NOTEXT, reply_to=reply_to, markup=markup)
     remember_photos(chat_id, mid, photos)
-    send(chat_id, f"⬆️ Выберите, куда опубликовать. Текст уйдёт ровно таким, как вы прислали, фото: {len(photos)}.",
-         reply_to=mid)
+    send(chat_id, f"⬆️ Выберите сеть или «Опубликовать везде». Текст уйдёт ровно таким, как вы прислали, фото: {len(photos)}. "
+                  "Можно нажать несколько кнопок подряд.", reply_to=mid)
 
 
 def publish_ready(target, html, plain, photos):
@@ -1441,7 +1492,22 @@ def handle_ready_callback(cq, chat_id, msg, data):
     plain = html_to_plain(html)
     photos = photos_for_post(chat_id, msg)
     if not plain and not photos:
-        send(chat_id, "❌ Не нашла текст и фото этого поста — пришлите его заново через «" + READY_BTN + "».")
+        send(chat_id, "❌ Не нашла текст и фото этого поста — пришлите его заново.")
+        return
+    if data == "rp_all":
+        names = {"th": ("Threads", THREADS_ON), "ig": ("Instagram", IG_ON), "max": ("MAX", MAX_ON), "pin": ("Pinterest", PIN_ON)}
+        lines = []
+        for t, (name, on) in names.items():
+            if not on:
+                continue
+            try:
+                where, link = publish_ready(t, html, plain, photos)
+                lines.append(f"✅ {where}" + (f": {link}" if link else ""))
+                log(f"Свой пост (везде) в {where}: {link}")
+            except Exception as e:
+                lines.append(f"❌ {name}: {htmlmod.escape(str(e)[:300])}")
+                log(f"Свой пост (везде): {name} не удалось: {e}")
+        send(chat_id, "Итог публикации:\n" + "\n".join(lines), reply_to=msg.get("message_id"))
         return
     try:
         where, link = publish_ready(data[3:], html, plain, photos)
@@ -1464,6 +1530,9 @@ def handle_callback(cq):
             tg("answerCallbackQuery", callback_query_id=cq["id"], text="Доступ закрыт", show_alert=True)
         except Exception:
             pass
+        return
+    if data.startswith("ch_"):
+        handle_choice_callback(cq, chat_id, msg, data)
         return
     if data.startswith("rp_"):
         handle_ready_callback(cq, chat_id, msg, data)
@@ -1509,7 +1578,7 @@ def handle_callback(cq):
         remember_photos(chat_id, new_id, photos_for_post(chat_id, msg))
 
 
-def handle(group):
+def handle(group, force_gen=False):
     """group - список сообщений (альбом = несколько сообщений с общим media_group_id)."""
     first = group[0]
     chat_id = first["chat"]["id"]
@@ -1524,16 +1593,7 @@ def handle(group):
         send(chat_id, f"Доступ закрыт. Ваш ID: <code>{user_id}</code>\nВладелец может добавить его в config.txt (ALLOWED_USER_IDS).")
         return
     if notes.startswith("/start") or notes.startswith("/help"):
-        send(chat_id, HELP)
-        tg("sendMessage", chat_id=chat_id, text=f"Кнопка «{READY_BTN}» теперь внизу экрана.", reply_markup=MENU_KEYBOARD)
-        return
-    if notes.strip() == READY_BTN or notes.strip().lower().split("@")[0] in READY_CMDS:
-        tg("sendMessage", chat_id=chat_id, text=READY_PROMPT,
-           reply_markup={"force_reply": True, "input_field_placeholder": "Готовый пост: текст и фото"})
-        return
-    ready_reply = next((m["reply_to_message"] for m in group if (m.get("reply_to_message", {}).get("text") or "").startswith(READY_PROMPT)), None)
-    if ready_reply:
-        handle_ready_post(chat_id, group, first["message_id"])
+        send(chat_id, HELP, markup={"remove_keyboard": True})
         return
 
     style_doc = next(
@@ -1554,6 +1614,9 @@ def handle(group):
         reply = reply["reply_to_message"]  # ответ на подсказку «✍️ Свой вариант» — берём исходный пост
     is_edit = bool(reply and reply.get("from", {}).get("is_bot") and not any("photo" in m for m in group))
     has_photo = any("photo" in m or m.get("document", {}).get("mime_type", "").startswith("image/") for m in group)
+    if not is_edit and not force_gen and (has_photo or notes):
+        ask_choice(chat_id, group, first["message_id"], has_photo)
+        return
     if is_edit:
         status_text = "✏️ Переписываю пост…"
     elif has_photo:
