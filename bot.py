@@ -70,6 +70,7 @@ VARIANT_SEP = "===ВАРИАНТ==="
 # Новое сообщение автора -> выбор: сгенерировать пост или опубликовать как есть (без Claude и правок)
 READY_NOTEXT = "🖼 Пост без текста (только фото)"
 CHOICE_TEXT = "Что сделать с этим постом?"
+PUBLISHED = {}  # (chat_id, message_id поста, сеть) -> ссылка: повторное нажатие кнопки не публикует дубль
 PENDING = {}  # (chat_id, message_id выбора) -> сообщения автора, пока не нажали «Сгенерировать/Опубликовать»
 
 THREADS_TOKEN = os.environ.get("THREADS_ACCESS_TOKEN", "").strip()
@@ -1500,8 +1501,12 @@ def handle_ready_callback(cq, chat_id, msg, data):
         for t, (name, on) in names.items():
             if not on:
                 continue
+            if (chat_id, msg.get("message_id"), t) in PUBLISHED:
+                lines.append(f"↩️ {name}: уже опубликовано, пропустила")
+                continue
             try:
                 where, link = publish_ready(t, html, plain, photos)
+                PUBLISHED[(chat_id, msg.get("message_id"), t)] = link
                 lines.append(f"✅ {where}" + (f": {link}" if link else ""))
                 log(f"Свой пост (везде) в {where}: {link}")
             except Exception as e:
@@ -1509,8 +1514,14 @@ def handle_ready_callback(cq, chat_id, msg, data):
                 log(f"Свой пост (везде): {name} не удалось: {e}")
         send(chat_id, "Итог публикации:\n" + "\n".join(lines), reply_to=msg.get("message_id"))
         return
+    pkey = (chat_id, msg.get("message_id"), data[3:])
+    if pkey in PUBLISHED:
+        send(chat_id, "↩️ Этот пост уже опубликован в эту сеть, дубль не делаю." + (f"\n{PUBLISHED[pkey]}" if PUBLISHED[pkey] else ""),
+             reply_to=msg.get("message_id"))
+        return
     try:
         where, link = publish_ready(data[3:], html, plain, photos)
+        PUBLISHED[pkey] = link
         send(chat_id, f"✅ Опубликовано в {where}" + (f"\n{link}" if link else ""), reply_to=msg.get("message_id"))
         log(f"Свой пост в {where}: {link}")
     except Exception as e:
