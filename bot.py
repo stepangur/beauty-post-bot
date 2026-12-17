@@ -41,6 +41,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from http.client import HTTPException
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -133,14 +134,40 @@ CUSTOM_PROMPT = "✍️ Напишите, что поправить, ответ�
 
 
 # ---------- HTTP ----------
-def http(url, data=None, headers=None, timeout=120, method=None):
+NET_RETRIES = 3  # попыток при обрыве связи (Connection reset by peer, таймаут и т.п.)
+
+
+def _transient(e):
+    """Временный сетевой сбой, после которого запрос можно повторить."""
+    if isinstance(e, urllib.error.HTTPError):
+        return False
+    if isinstance(e, urllib.error.URLError):
+        return not isinstance(e.reason, ssl.SSLCertVerificationError)
+    return isinstance(e, (ConnectionError, TimeoutError, HTTPException))
+
+
+def urlopen_read(req, timeout=60, retries=NET_RETRIES, context=None):
+    """urlopen + read с повторами при обрыве связи. HTTP-ошибки не повторяем — их разбирает вызывающий.
+    retries=1 — для запросов, повтор которых может создать дубль публикации."""
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=context) as r:
+                return r.read()
+        except Exception as e:
+            if attempt == retries - 1 or not _transient(e):
+                raise
+            url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+            log(f"Сетевой сбой ({e}), повтор {attempt + 2}/{retries}: {url.split('?')[0][:80]}")
+            time.sleep(3 * (attempt + 1))
+
+
+def http(url, data=None, headers=None, timeout=120, method=None, retries=NET_RETRIES):
     body = json.dumps(data).encode() if data is not None else None
     h = {"Content-Type": "application/json"} if body else {}
     h.update(headers or {})
     req = urllib.request.Request(url, data=body, headers=h, method=method or ("POST" if body else "GET"))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
+        return json.loads(urlopen_read(req, timeout, retries))
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:500]}") from None
 
@@ -154,8 +181,7 @@ def tg(method, **params):
 
 def download_file_bytes(file_id):
     path = tg("getFile", file_id=file_id)["file_path"]
-    with urllib.request.urlopen(f"https://api.telegram.org/file/bot{TG_TOKEN}/{path}", timeout=60) as r:
-        return r.read()
+    return urlopen_read(f"https://api.telegram.org/file/bot{TG_TOKEN}/{path}", timeout=60)
 
 
 def download_photo(file_id):
@@ -433,21 +459,21 @@ def do_update_style(chat_id, doc, reply_to):
 # Фото к постам и состояние превью храним в памяти текущего запуска. Если запуск сменился,
 # фото берутся из самого превью (это фото-сообщение) или из исходного сообщения автора.
 POST_PHOTOS = {}  # (chat_id, message_id поста) -> [file_id, ...]
+ALBUM_POSTS = {}  # media_group_id -> [(chat_id, message_id), ...]: куда дописать фото альбома, пришедшие с опозданием
 PREVIEWS = {}  # (chat_id, message_id превью) -> dict
 THREADS_LIMIT = 500
 _pin_token_cache = {"token": PIN_TOKEN, "until": 0 if not PIN_TOKEN else float("inf")}
 _boards_cache = []
 
 
-def http_form(url, params, headers=None, method="POST", timeout=60):
+def http_form(url, params, headers=None, method="POST", timeout=60, retries=NET_RETRIES):
     """POST/DELETE с application/x-www-form-urlencoded (нужно Threads и OAuth Pinterest)."""
     body = urllib.parse.urlencode(params).encode()
     h = {"Content-Type": "application/x-www-form-urlencoded"}
     h.update(headers or {})
     req = urllib.request.Request(url, data=body, headers=h, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read() or b"{}")
+        return json.loads(urlopen_read(req, timeout, retries) or b"{}")
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:500]}") from None
 
@@ -514,6 +540,42 @@ def save_photo_state():
                     _state_sha["sha"] = None
     except Exception as e:
         log(f"Не удалось сохранить {STATE_PATH}: {e}")
+
+
+def group_photos(group):
+    photos = [m["photo"][-1]["file_id"] for m in group if "photo" in m]
+    photos += [m["document"]["file_id"] for m in group if m.get("document", {}).get("mime_type", "").startswith("image/")]
+    return photos[:MAX_POST_PHOTOS]
+
+
+def track_album(group, chat_id, message_id):
+    """Запоминаем, к какому сообщению бота привязан альбом — чтобы дописать фото, пришедшие позже."""
+    gid = group[0].get("media_group_id") if group else None
+    if gid and message_id:
+        ALBUM_POSTS.setdefault(gid, []).append((chat_id, message_id))
+        while len(ALBUM_POSTS) > 50:
+            ALBUM_POSTS.pop(next(iter(ALBUM_POSTS)))
+
+
+def add_late_album_photos(chat_id, group):
+    """Часть альбома пришла отдельной пачкой — дописываем фото к уже созданному выбору/посту, не начинаем новый."""
+    targets = ALBUM_POSTS.get(group[0].get("media_group_id"))
+    if not targets:
+        return False
+    extra = group_photos(group)
+    total = 0
+    for key in targets:
+        if key in PENDING:
+            PENDING[key].extend(group)
+        if key in POST_PHOTOS:
+            POST_PHOTOS[key] = (POST_PHOTOS[key] + [f for f in extra if f not in POST_PHOTOS[key]])[:MAX_POST_PHOTOS]
+            total = max(total, len(POST_PHOTOS[key]))
+    if THREADS_ON or PIN_ON or MAX_ON or IG_ON:
+        save_photo_state()
+    log(f"Альбом: догрузилось ещё {len(extra)} фото, всего {total}")
+    send(chat_id, f"📎 Догрузилось ещё фото альбома ({len(extra)}) — добавила к посту, теперь фото: {total}.",
+         reply_to=targets[-1][1])
+    return True
 
 
 def remember_photos(chat_id, message_id, photos):
@@ -900,7 +962,7 @@ def threads_publish(text, tag, photo_ids):
             params["topic_tag"] = tag
         cid = http_form(f"{TH_API}/{uid}/threads", params)["id"]
         _threads_wait(cid)
-        mid = http_form(f"{TH_API}/{uid}/threads_publish", {**base, "creation_id": cid})["id"]
+        mid = http_form(f"{TH_API}/{uid}/threads_publish", {**base, "creation_id": cid}, retries=1)["id"]
         try:
             return http(f"{TH_API}/{mid}?fields=permalink&access_token={THREADS_TOKEN}", timeout=30).get("permalink", "")
         except Exception:
@@ -911,11 +973,11 @@ def threads_publish(text, tag, photo_ids):
 
 
 # --- Instagram API (Graph API, токен системного пользователя — не истекает) ---
-def ig_call(path, params=None, method="POST"):
+def ig_call(path, params=None, method="POST", retries=NET_RETRIES):
     prm = {**(params or {}), "access_token": IG_TOKEN}
     if method == "GET":
         return http(f"{IG_API}/{path}?{urllib.parse.urlencode(prm)}", timeout=60)
-    return http_form(f"{IG_API}/{path}", prm)
+    return http_form(f"{IG_API}/{path}", prm, retries=retries)
 
 
 def ig_check():
@@ -1005,7 +1067,7 @@ def ig_publish_post(caption, photo_ids, tags=""):
         else:
             cid = ig_call(f"{IG_USER}/media", {"image_url": urls[0], "caption": caption})["id"]
         _ig_wait(cid)
-        mid = ig_call(f"{IG_USER}/media_publish", {"creation_id": cid})["id"]
+        mid = ig_call(f"{IG_USER}/media_publish", {"creation_id": cid}, retries=1)["id"]
         _ig_log_result(mid)
         if tags and IG_HASHTAGS == "comment":
             try:
@@ -1032,7 +1094,7 @@ def ig_publish_stories(photo_ids):
             uploaded.append((path, sha))
             cid = ig_call(f"{IG_USER}/media", {"media_type": "STORIES", "image_url": url})["id"]
             _ig_wait(cid)
-            mid = ig_call(f"{IG_USER}/media_publish", {"creation_id": cid})["id"]
+            mid = ig_call(f"{IG_USER}/media_publish", {"creation_id": cid}, retries=1)["id"]
             link = link or _ig_permalink(mid)
         return link
     finally:
@@ -1089,7 +1151,7 @@ def pin_publish(board_id, title, desc, alt, photo_ids):
 _max_ssl = {"ctx": None}
 
 
-def _max_request(url, body=None, headers=None, method=None, timeout=60):
+def _max_request(url, body=None, headers=None, method=None, timeout=60, retries=NET_RETRIES):
     """Запрос к MAX. У platform-api2.max.ru сертификат Минцифры / неполная цепочка —
     если стандартная проверка падает, повторяем без неё (так же сделано в putevka-autopost)."""
     h = {"Authorization": MAX_TOKEN}
@@ -1097,9 +1159,8 @@ def _max_request(url, body=None, headers=None, method=None, timeout=60):
     req = urllib.request.Request(url, data=body, headers=h, method=method or ("POST" if body is not None else "GET"))
     for attempt in range(2):
         try:
-            with urllib.request.urlopen(req, timeout=timeout, context=_max_ssl["ctx"]) as r:
-                raw = r.read()
-                return json.loads(raw) if raw.strip() else {}
+            raw = urlopen_read(req, timeout, retries, context=_max_ssl["ctx"])
+            return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"MAX HTTP {e.code}: {e.read().decode(errors='replace')[:400]}") from None
         except (ssl.SSLCertVerificationError, urllib.error.URLError) as e:
@@ -1110,10 +1171,10 @@ def _max_request(url, body=None, headers=None, method=None, timeout=60):
             _max_ssl["ctx"] = ssl._create_unverified_context()
 
 
-def max_api(method, path, params=None, data=None):
+def max_api(method, path, params=None, data=None, retries=NET_RETRIES):
     url = f"{MAX_API}{path}" + (f"?{urllib.parse.urlencode(params)}" if params else "")
     body = json.dumps(data).encode() if data is not None else None
-    return _max_request(url, body, {"Content-Type": "application/json"} if body else None, method=method)
+    return _max_request(url, body, {"Content-Type": "application/json"} if body else None, method=method, retries=retries)
 
 
 def max_check():
@@ -1176,20 +1237,20 @@ def max_publish(chat_id, post_html, photo_ids):
     if len(html_to_plain(text)) > MAX_TEXT_LIMIT:
         raise RuntimeError(f"текст длиннее {MAX_TEXT_LIMIT} символов — сократите через «✍️ Править»")
     attachments = []
-    for fid in photo_ids[:MAX_MAX_PHOTOS]:
+    photo_ids = list(photo_ids)[:MAX_MAX_PHOTOS]
+    for n, fid in enumerate(photo_ids, 1):
         try:
             attachments.append({"type": "image", "payload": {"token": max_upload_image(download_file_bytes(fid))}})
-        except Exception as e:
-            log(f"MAX: фото не загрузилось: {e}")
-    if photo_ids and not attachments:
-        raise RuntimeError("не удалось загрузить ни одного фото в MAX")
+        except Exception as e:  # не публикуем пост с неполным набором фото
+            log(f"MAX: фото {n} из {len(photo_ids)} не загрузилось: {e}")
+            raise RuntimeError(f"фото {n} из {len(photo_ids)} не загрузилось в MAX ({e}) — пост не опубликован, нажмите кнопку ещё раз") from None
     body = {"text": text, "format": "html"}
     if attachments:
         body["attachments"] = attachments
     for delay in (0, 2, 4, 8, 15):  # MAX обрабатывает фото после загрузки — ждём attachment.not.ready
         time.sleep(delay)
         try:
-            res = max_api("POST", "/messages", {"chat_id": int(chat_id)}, body)
+            res = max_api("POST", "/messages", {"chat_id": int(chat_id)}, body, retries=1)
             break
         except RuntimeError as e:
             if "attachment.not.ready" not in str(e) or delay == 15:
@@ -1362,9 +1423,8 @@ def ask_choice(chat_id, group, reply_to, has_photo):
                                    {"text": "📤 Опубликовать как есть", "callback_data": "ch_pub"}]]}
     mid = send(chat_id, CHOICE_TEXT, reply_to=reply_to, markup=markup)
     PENDING[(chat_id, mid)] = group
-    photos = [m["photo"][-1]["file_id"] for m in group if "photo" in m]
-    photos += [m["document"]["file_id"] for m in group if m.get("document", {}).get("mime_type", "").startswith("image/")]
-    remember_photos(chat_id, mid, photos[:MAX_POST_PHOTOS])
+    remember_photos(chat_id, mid, group_photos(group))
+    track_album(group, chat_id, mid)
 
 
 def group_from_state(chat_id, msg):
@@ -1429,9 +1489,7 @@ def handle_ready_post(chat_id, group, reply_to):
     html = ""
     if src:
         html = tg_entities_to_html(src.get("caption") or src.get("text"), src.get("caption_entities") or src.get("entities"))
-    photos = [m["photo"][-1]["file_id"] for m in group if "photo" in m]
-    photos += [m["document"]["file_id"] for m in group if m.get("document", {}).get("mime_type", "").startswith("image/")]
-    photos = photos[:MAX_POST_PHOTOS]
+    photos = group_photos(group)
     if not html.strip() and not photos:
         send(chat_id, "Не нашла ни текста, ни фото — пришлите пост ещё раз.")
         return
@@ -1441,6 +1499,7 @@ def handle_ready_post(chat_id, group, reply_to):
         return
     mid = send(chat_id, html if html.strip() else READY_NOTEXT, reply_to=reply_to, markup=markup)
     remember_photos(chat_id, mid, photos)
+    track_album(group, chat_id, mid)
     send(chat_id, f"⬆️ Выберите сеть (Threads — сначала покажу превью с адаптацией текста) или «Опубликовать в Instagram и MAX». Текст уйдёт ровно таким, как вы прислали, фото: {len(photos)}. "
                   "Можно нажать несколько кнопок подряд.", reply_to=mid)
 
@@ -1632,6 +1691,8 @@ def handle(group, force_gen=False):
     if notes.startswith("/start") or notes.startswith("/help"):
         send(chat_id, HELP, markup={"remove_keyboard": True})
         return
+    if not force_gen and first.get("media_group_id") and add_late_album_photos(chat_id, group):
+        return
 
     style_doc = next(
         (m["document"] for m in group if "document" in m and not m["document"].get("mime_type", "").startswith("image/")),
@@ -1724,8 +1785,12 @@ def handle(group, force_gen=False):
 
 def process(updates):
     if any(u.get("message", {}).get("media_group_id") for u in updates):
-        time.sleep(2)  # даём альбому догрузиться
-        updates += tg("getUpdates", offset=updates[-1]["update_id"] + 1, timeout=0, allowed_updates=["message", "callback_query"])
+        for _ in range(6):  # даём альбому догрузиться: ждём, пока 2 с подряд не придёт новых фото (не дольше ~12 с)
+            time.sleep(2)
+            more = tg("getUpdates", offset=updates[-1]["update_id"] + 1, timeout=0, allowed_updates=["message", "callback_query"])
+            updates += more
+            if not any(u.get("message", {}).get("media_group_id") for u in more):
+                break
     groups, order = {}, []  # собираем альбомы вместе
     callbacks = []
     for u in updates:
